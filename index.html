@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#05090b" />
+    <title>ZERO LAYER — RTS с терраформингом</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' fill='%2305090b'/><path d='M8 44 L24 30 L40 38 L56 18' stroke='%233ef0c5' stroke-width='5' fill='none'/></svg>" />
+  </head>
+  <body>
+    <canvas id="game"></canvas>
+    <canvas id="overlay"></canvas>
+
+    <div id="hud" class="hidden">
+      <header id="topbar">
+        <div class="stat energy-stat">
+          <span class="stat-label">ЭНЕРГИЯ</span>
+          <div class="stat-main"><strong id="energy">150</strong><span id="income">+0/с</span></div>
+        </div>
+        <div class="stat zero-stat">
+          <span class="stat-label">ЗЕРОСЛОЙ</span>
+          <div class="stat-main"><strong id="zero">0%</strong><span id="zero-detail">0 клеток</span></div>
+          <div class="meter"><i id="zero-bar"></i></div>
+        </div>
+        <div class="stat">
+          <span class="stat-label">АРМИЯ</span>
+          <div class="stat-main"><strong id="army">0</strong><span id="army-label">юнитов</span></div>
+        </div>
+        <div class="stat enemy-stat">
+          <span class="stat-label">ПРОТИВНИК</span>
+          <div class="stat-main"><strong id="enemy-zero">0%</strong><span id="enemy-detail">зерослоя</span></div>
+        </div>
+        <div class="spacer"></div>
+        <button id="btn-pause" class="icon-btn" title="Пауза (P)">Ⅱ</button>
+        <button id="btn-speed" class="icon-btn speed-btn" title="Скорость игры">1×</button>
+        <button id="btn-sound" class="icon-btn" title="Звук (M)">♪</button>
+        <button id="btn-help" class="icon-btn" title="Как играть (H)">?</button>
+      </header>
+
+      <div id="banner" class="banner hidden"></div>
+
+      <div id="toolbar"></div>
+
+      <div id="minimap-wrap">
+        <div class="mini-head"><span>КАРТА</span><span id="time-label">00:00</span></div>
+        <canvas id="minimap"></canvas>
+      </div>
+
+      <div id="panel">
+        <div id="panel-content"></div>
+      </div>
+
+      <div id="tips">
+        <span><b>ЛКМ</b> выбор · <b>ПКМ</b> приказ</span>
+        <span><b>WASD</b> камера · <b>колесо</b> зум</span>
+        <span><b>Q/E/R</b> инструменты земли · <b>X</b> стоп</span>
+        <span><b>Space</b> к базе</span>
+      </div>
+
+      <div id="toasts"></div>
+    </div>
+
+    <div id="menu" class="overlay">
+      <div class="menu-bg"></div>
+      <div class="menu-inner">
+        <div class="eyebrow"><span class="dot"></span> ТАКТИЧЕСКАЯ RTS · ТЕРРАФОРМИНГ · 1v1</div>
+        <h1 class="logo">ZERO<span>LAYER</span></h1>
+        <p class="tagline">
+          Земля — это оружие. Ровняй грунт до <b>зерослоя</b>, собирай энергию,
+          строй армию и сотри противника с карты.
+        </p>
+
+        <div class="diff-row" id="diff-row">
+          <button class="diff-card" data-diff="easy">
+            <span class="diff-name">ПРОСТОЙ</span>
+            <span class="diff-desc">Бот не спешит. Освой механику.</span>
+            <span class="diff-bars"><i></i><i></i><i></i></span>
+          </button>
+          <button class="diff-card active" data-diff="normal">
+            <span class="diff-name">НОРМАЛЬНЫЙ</span>
+            <span class="diff-desc">Честная война за каждый метр.</span>
+            <span class="diff-bars"><i></i><i></i><i></i></span>
+          </button>
+          <button class="diff-card" data-diff="hard">
+            <span class="diff-name">СЛОЖНЫЙ</span>
+            <span class="diff-desc">Бот давит с первых минут.</span>
+            <span class="diff-bars"><i></i><i></i><i></i></span>
+          </button>
+        </div>
+
+        <div class="menu-start">
+          <button id="start-btn" class="primary">НАЧАТЬ БОЙ</button>
+          <button id="menu-help-btn" class="ghost">УПРАВЛЕНИЕ И ПРАВИЛА</button>
+        </div>
+
+        <div class="menu-cols">
+          <div class="menu-col">
+            <h3>ЭКОНОМИКА</h3>
+            <p>Клетки на твоей половине, выровненные в <b>зерослой</b>, дают энергию каждую секунду. База добавляет немного сверху.</p>
+          </div>
+          <div class="menu-col">
+            <h3>ТЕРРАФОРМИНГ</h3>
+            <p>Ровнятель выводит грунт в ноль, рытель роет рвы, строитель холмов насыпает горы. Инструменты Q/E/R работают только на своей половине. Ракеты оставляют воронки.</p>
+          </div>
+          <div class="menu-col">
+            <h3>ВОЙНА</h3>
+            <p>База открывает стройку, завод производит юнитов. Победа — когда у врага не осталось ни зданий, ни юнитов.</p>
+          </div>
+        </div>
+      </div>
+      <div class="menu-footer">ZERO LAYER · прототип 0.1</div>
+    </div>
+
+    <div id="help" class="overlay hidden">
+      <div class="help-inner">
+        <div class="help-head">
+          <div>
+            <div class="eyebrow">ПОЛЕВОЙ УСТАВ</div>
+            <h2>КАК ЭТО РАБОТАЕТ</h2>
+          </div>
+          <button id="help-close" class="icon-btn">✕</button>
+        </div>
+        <div class="help-grid">
+          <section>
+            <h3>ЗЕРОСЛОЙ</h3>
+            <p>Высота 0 — идеальная плоскость. Каждая клетка у нуля на твоей половине приносит <b>0.024 энергии/с</b> (плюс 4 за базу). Процент зерослоя виден в шапке.</p>
+            <p>Холмы замедляют юнитов, спуск — ускоряет. Ракетные воронки портят и свой, и чужой зерослой.</p>
+            <p>Инструменты <b>Q / E / R</b> мгновенно ровняют, копают и насыпают землю, но работают <b>только на твоей половине</b> и тратят энергию.</p>
+          </section>
+          <section>
+            <h3>ЮНИТЫ</h3>
+            <p><b>Ракетчик</b> — стреляет, оставляет воронки.</p>
+            <p><b>Рытель канав</b> — роет рвы глубиной 1.75.</p>
+            <p><b>Строитель холмов</b> — насыпает холмы.</p>
+            <p><b>Ровнятель</b> — выравнивает грунт до нуля.</p>
+            <p>ПКМ по земле отдаёт приказ на работу. Юниты работают, пока участок не будет готов.</p>
+          </section>
+          <section>
+            <h3>УПРАВЛЕНИЕ</h3>
+            <div class="keys">
+              <span><b>ЛКМ</b> выбор / рамка</span>
+              <span><b>ПКМ</b> идти / атака / работа</span>
+              <span><b>Shift</b> добавить к выбору</span>
+              <span><b>Q / E / R</b> ровнять / копать / насыпать</span>
+              <span><b>WASD / стрелки</b> камера</span>
+              <span><b>Колесо</b> зум</span>
+              <span><b>Ctrl+A</b> вся армия</span>
+              <span><b>X</b> стоп</span>
+              <span><b>Space</b> к базе</span>
+              <span><b>P</b> пауза</span>
+              <span><b>M</b> звук</span>
+            </div>
+          </section>
+          <section>
+            <h3>СТРОЙКА</h3>
+            <p>Выбери базу → построй завод (180) или ещё одну базу (260). Место должно быть <b>ровным</b> и на твоей половине.</p>
+            <p>Выбери завод → закажи юнитов (1–4). ПКМ по земле при выбранном заводе задаёт точку сбора.</p>
+          </section>
+        </div>
+        <button id="help-ok" class="primary">ПОНЯТНО</button>
+      </div>
+    </div>
+
+    <div id="gameover" class="overlay hidden">
+      <div class="menu-bg"></div>
+      <div class="menu-inner result-inner">
+        <div class="eyebrow" id="result-eyebrow">ОПЕРАЦИЯ ЗАВЕРШЕНА</div>
+        <h2 id="result-title" class="result-title">ПОБЕДА</h2>
+        <p id="result-text" class="tagline"></p>
+        <div id="result-stats" class="stats"></div>
+        <div class="result-actions">
+          <button id="again-btn" class="primary">ЕЩЁ РАЗ</button>
+          <button id="menu-btn" class="ghost">В МЕНЮ</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
