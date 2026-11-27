@@ -695,26 +695,31 @@ export class Game {
     const lastMark = this.paintMarks.find((m) => m.id === b.markId);
     const markMoved = lastMark ? dist(mx, my, lastMark.x, lastMark.y) : Infinity;
     if (!lastMark || markMoved > radius * 0.32) {
-      const mark: PaintMark = {
-        id: nextId++,
-        x: mx,
-        y: my,
-        radius,
-        life: PAINT_MARK_LIFE,
-        maxLife: PAINT_MARK_LIFE,
-        color: def.color
-      };
-      this.paintMarks.push(mark);
-      b.markId = mark.id;
-      if (this.paintMarks.length > 120) {
-        this.paintMarks.splice(0, this.paintMarks.length - 120);
-      }
+      b.markId = this.addPaintMark(mx, my, radius, def.color).id;
     } else {
       lastMark.x = mx;
       lastMark.y = my;
       lastMark.life = PAINT_MARK_LIFE;
       lastMark.color = def.color;
     }
+  }
+
+  /** Добавляет тающий след кисти (используется игроком и ботом). */
+  addPaintMark(x: number, y: number, radius: number, color: string): PaintMark {
+    const mark: PaintMark = {
+      id: nextId++,
+      x,
+      y,
+      radius,
+      life: PAINT_MARK_LIFE,
+      maxLife: PAINT_MARK_LIFE,
+      color
+    };
+    this.paintMarks.push(mark);
+    if (this.paintMarks.length > 120) {
+      this.paintMarks.splice(0, this.paintMarks.length - 120);
+    }
+    return mark;
   }
 
   private updatePaintMarks(dt: number): void {
@@ -865,6 +870,7 @@ export class Game {
       bob: randRange(0, 6.28),
       scanTimer: randRange(0, 0.4),
       dustTimer: 0,
+      stuckTimer: 0,
       anchorX: x,
       anchorY: y,
       autoTargetId: null
@@ -899,6 +905,7 @@ export class Game {
       u.anchorX = px;
       u.anchorY = py;
       u.autoTargetId = null;
+      u.stuckTimer = 0;
 
       if (enemyTarget && u.kind === 'rocket') {
         u.order = { type: 'attack', targetId: enemyTarget.id };
@@ -933,12 +940,25 @@ export class Game {
     this.sfx('order', wx, wy);
   }
 
-  stopUnits(units: Unit[]): void {
-    for (const u of units) {
+  /** Спасательная работа: юнит действует на цель, находясь на краю радиуса. */
+  issueRescueWork(unit: Unit, wx: number, wy: number, reach: number): void {
+    unit.order = { type: 'work', x: wx, y: wy, reach };
+    unit.path = null;
+    unit.pathIdx = 0;
+    unit.repath = 0;
+    unit.working = false;
+    unit.stuckTimer = 0;
+    unit.autoTargetId = null;
+    unit.anchorX = wx;
+    unit.anchorY = wy;
+  }
+
+  stopUnits(units: Unit[]): void {    for (const u of units) {
       u.order = null;
       u.path = null;
       u.working = false;
       u.autoTargetId = null;
+      u.stuckTimer = 0;
       u.anchorX = u.x;
       u.anchorY = u.y;
     }
@@ -1183,6 +1203,7 @@ export class Game {
 
     if (!order) {
       u.working = false;
+      u.stuckTimer = 0;
       this.autoAcquire(u, dt);
       return;
     }
@@ -1208,6 +1229,7 @@ export class Game {
       const d = dist(u.x, u.y, point.x, point.y);
       if (d <= def.range) {
         u.path = null;
+        u.stuckTimer = 0;
         u.facing = Math.atan2(point.y - u.y, point.x - u.x);
         if (this.rocketCanHit(u, point)) {
           if (u.cooldown <= 0) this.fireAtPoint(u, point);
@@ -1228,11 +1250,13 @@ export class Game {
         return;
       }
       const d = dist(u.x, u.y, order.x, order.y);
-      if (d > 6) {
+      const reach = order.reach ?? 6;
+      if (d > reach) {
         u.working = false;
-        this.moveUnit(u, order.x, order.y, dt, 4);
+        this.moveUnit(u, order.x, order.y, dt, reach);
       } else {
         u.working = true;
+        u.stuckTimer = 0;
         u.path = null;
         this.applyWork(u, def.work, order, dt);
       }
@@ -1252,6 +1276,7 @@ export class Game {
       const tp = this.targetPoint(u, target);
       if (d <= def.range) {
         u.path = null;
+        u.stuckTimer = 0;
         u.facing = Math.atan2(tp.y - u.y, tp.x - u.x);
         if (u.kind !== 'rocket' || this.rocketCanHit(u, tp)) {
           if (u.cooldown <= 0) this.fireProjectile(u, target);
@@ -1389,6 +1414,7 @@ export class Game {
         }
       }
       if (!slid) {
+        u.stuckTimer += dt;
         u.path = null;
         u.repath = 0.35;
         return false;
@@ -1405,6 +1431,7 @@ export class Game {
 
     u.x += dirx * moveStep;
     u.y += diry * moveStep;
+    if (moveStep > 0.05) u.stuckTimer = 0;
     u.facing = Math.atan2(diry, dirx);
     u.bob += dt * (1.6 + speed * 0.03);
     return dist(u.x, u.y, tx, ty) <= stopDist;

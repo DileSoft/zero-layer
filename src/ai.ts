@@ -2,14 +2,27 @@ import {
   BUILDINGS,
   CELL,
   DIFFICULTY,
+  GRID_H,
+  GRID_W,
   MID_X,
   UNITS,
   WORLD_H,
   WORLD_W
 } from './config';
 import type { Game } from './game';
-import type { Building, DifficultyDef, DifficultyKey, Unit, UnitKind } from './types';
+import { findPath } from './pathfinding';
+import type { Building, DifficultyDef, DifficultyKey, Unit, UnitKind, Vec } from './types';
 import { clamp, dist, randRange } from './utils';
+
+interface RescueJob {
+  unitId: number;
+  until: number;
+  points: Vec[];
+  radius: number;
+  rate: number;
+  cost: number;
+  dust: number;
+}
 
 export class Bot {
   private game: Game;
@@ -21,6 +34,9 @@ export class Bot {
   private targetFlatten: number;
   private reserve: number;
   private nextDigger = true;
+  private rescueCooldown = new Map<number, number>();
+  private rescueAssignUntil = new Map<number, number>();
+  private rescueJobs: RescueJob[] = [];
 
   constructor(game: Game, difficulty: DifficultyKey) {
     this.game = game;
@@ -35,6 +51,7 @@ export class Bot {
     this.timer -= dt;
     this.waveTimer += dt;
     this.harassTimer += dt;
+    this.updateRescue(dt);
     if (this.timer <= 0) {
       this.timer = this.cfg.interval * randRange(0.85, 1.15);
       this.think();
@@ -67,6 +84,7 @@ export class Bot {
     const buildings = this.aliveBuildings();
     if (!base && buildings.length === 0) return;
 
+    this.rescueStuck();
     this.defend();
 
     if (base) this.manageBuildings(base);
@@ -279,6 +297,190 @@ export class Bot {
       }
     }
     return best;
+  }
+
+  /* ----------------------------- rescue stuck ---------------------------- */
+
+  private rescueStuck(): void {
+    const t = this.game.time;
+    for (const u of this.ownUnits()) {
+      if (u.stuckTimer < 2.2 || !this.nearSteep(u)) continue;
+      if ((this.rescueCooldown.get(u.id) ?? 0) > t) continue;
+      this.rescueCooldown.set(u.id, t + 12);
+      if (u.x >= MID_X + 46) {
+        if (this.rescueJobs.length < 2) this.rescueWithTerraform(u);
+      } else {
+        this.rescueWithUnits(u);
+      }
+    }
+  }
+
+  /** Есть ли рядом с юнитом крутой склон, из-за которого он мог застрять. */
+  private nearSteep(u: Unit): boolean {
+    if (this.game.isSteepAt(u.x, u.y)) return true;
+    for (let i = 0; i < 10; i++) {
+      const a = (i * Math.PI) / 5;
+      for (const r of [18, 30]) {
+        if (this.game.isSteepAt(u.x + Math.cos(a) * r, u.y + Math.sin(a) * r)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Ближайшая проходимая точка, куда можно проложить путь от юнита. */
+  private findOpenSpot(u: Unit, ownHalfOnly: boolean): Vec | null {
+    for (let r = 22; r <= 170; r += 14) {
+      let best: Vec | null = null;
+      for (let i = 0; i < 24; i++) {
+        const a = (i * Math.PI) / 12 + r * 0.11;
+        const x = u.x + Math.cos(a) * r;
+        const y = u.y + Math.sin(a) * r;
+        if (x < 24 || y < 24 || x > WORLD_W - 24 || y > WORLD_H - 24) continue;
+        if (ownHalfOnly && x < MID_X + 44) continue;
+        if (this.game.isBlockedAt(x, y) || this.game.isSteepAt(x, y)) continue;
+        if (!best) best = { x, y };
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  /** Терраформирование своей половины: бот «рисует» ровный коридор к юниту. */
+  private rescueWithTerraform(u: Unit): void {
+    if (this.rescueJobs.some((j) => j.unitId === u.id)) return;
+    const open = this.findOpenSpot(u, true);
+    const base = this.base();
+    const goal: Vec =
+      open ?? (base ? { x: base.x, y: base.y } : { x: (MID_X + WORLD_W) / 2, y: u.y });
+    const d = Math.max(1, dist(u.x, u.y, goal.x, goal.y));
+    const ux = (goal.x - u.x) / d;
+    const uy = (goal.y - u.y) / d;
+    const points: Vec[] = [{ x: u.x, y: u.y }];
+    for (let i = 1; i <= 2; i++) {
+      const step = Math.min(55 * i, d);
+      points.push({
+        x: clamp(u.x + ux * step, MID_X + 44, WORLD_W - 24),
+        y: clamp(u.y + uy * step, 24, WORLD_H - 24)
+      });
+    }
+    this.rescueJobs.push({
+      unitId: u.id,
+      until: this.game.time + 9,
+      points,
+      radius: 38,
+      rate: 0.9,
+      cost: 6,
+      dust: 0
+    });
+    this.game.addMarker(u.x, u.y, 'work', '#ff7a4d');
+    this.game.addParticles(u.x, u.y, 10, {
+      color: '#ff7a4d',
+      speed: 35,
+      life: 0.7,
+      size: 1.6,
+      gravity: 0
+    });
+  }
+
+  private updateRescue(dt: number): void {
+    if (this.rescueJobs.length === 0) return;
+    const p = this.game.enemy;
+    for (let i = this.rescueJobs.length - 1; i >= 0; i--) {
+      const job = this.rescueJobs[i];
+      const u = this.game.units.find((x) => x.id === job.unitId && !x.dead && x.owner === 1);
+      const free = u && !this.game.isSteepAt(u.x, u.y) && u.stuckTimer < 0.3;
+      if (!u || free || this.game.time > job.until) {
+        this.rescueJobs.splice(i, 1);
+        continue;
+      }
+      const cost = job.cost * dt;
+      if (p.energy < cost) continue;
+      p.energy -= cost;
+      const n = job.points.length;
+      for (const pt of job.points) {
+        this.game.terrain.levelCircle(pt.x, pt.y, job.radius, 0, job.rate / n, dt);
+      }
+      job.dust -= dt;
+      if (job.dust <= 0) {
+        job.dust = 0.16;
+        const pt = job.points[Math.floor(Math.random() * n)];
+        this.game.addPaintMark(pt.x, pt.y, job.radius, '#ff7a4d');
+        this.game.addParticles(pt.x + randRange(-12, 12), pt.y + randRange(-12, 12), 1, {
+          color: '#c9a57a',
+          speed: 18,
+          life: 0.6,
+          size: 1.5,
+          gravity: -4
+        });
+      }
+    }
+  }
+
+  /** Освобождение юнита на чужой половине: терраформеры или ракеты. */
+  private rescueWithUnits(u: Unit): void {
+    const open = this.findOpenSpot(u, false);
+    const gap = open ? dist(u.x, u.y, open.x, open.y) : 0;
+    // Терраформер может встать на ближайшей открытой точке и обработать
+    // юнит, только если тот попадает в радиус его работы.
+    const terraAim: Vec = open ?? { x: u.x, y: u.y };
+    // Ракеты бьют по барьеру между юнитом и открытой землёй.
+    let rocketAim: Vec = { x: u.x, y: u.y };
+    if (open) {
+      const ux = (open.x - u.x) / Math.max(1, gap);
+      const uy = (open.y - u.y) / Math.max(1, gap);
+      const step = clamp(gap - 8, 20, 42);
+      rocketAim = { x: u.x + ux * step, y: u.y + uy * step };
+    }
+
+    const t = this.game.time;
+    const terra = this.ownUnits()
+      .filter(
+        (x) =>
+          x.kind !== 'rocket' &&
+          x.stuckTimer < 1.2 &&
+          (this.rescueAssignUntil.get(x.id) ?? 0) <= t
+      )
+      .sort((a, b) => {
+        const pa = a.kind === 'flatten' ? 0 : a.kind === 'hill' ? 1 : 2;
+        const pb = b.kind === 'flatten' ? 0 : b.kind === 'hill' ? 1 : 2;
+        return pa - pb || dist(a.x, a.y, u.x, u.y) - dist(b.x, b.y, u.x, u.y);
+      });
+
+    for (const c of terra) {
+      const work = UNITS[c.kind].work;
+      if (!work) continue;
+      if (gap > work.radius + 8) continue;
+      if (!this.canReach(c, terraAim.x, terraAim.y)) continue;
+      this.game.issueRescueWork(c, u.x, u.y, work.radius);
+      this.rescueAssignUntil.set(c.id, t + 14);
+      this.game.addMarker(u.x, u.y, 'work', '#ff7a4d');
+      return;
+    }
+
+    const rockets = this.ownUnits('rocket')
+      .filter((x) => x.stuckTimer < 1.2 && dist(x.x, x.y, u.x, u.y) < 700)
+      .sort(
+        (a, b) => dist(a.x, a.y, rocketAim.x, rocketAim.y) - dist(b.x, b.y, rocketAim.x, rocketAim.y)
+      )
+      .slice(0, 2);
+    if (rockets.length > 0) {
+      this.game.issueOrders(rockets, rocketAim.x, rocketAim.y, null, 'act');
+      this.game.addMarker(rocketAim.x, rocketAim.y, 'attack', '#ff7a4d');
+    }
+  }
+
+  private canReach(u: Unit, x: number, y: number): boolean {
+    const path = findPath(
+      this.game.nav,
+      GRID_W,
+      GRID_H,
+      Math.floor(u.x / CELL),
+      Math.floor(u.y / CELL),
+      Math.floor(x / CELL),
+      Math.floor(y / CELL),
+      9000
+    );
+    return path != null;
   }
 
   /* --------------------------------- waves ------------------------------- */

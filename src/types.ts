@@ -64,7 +64,7 @@ export type Order =
   | { type: 'move'; x: number; y: number }
   | { type: 'attack'; targetId: number }
   | { type: 'attackGround'; x: number; y: number }
-  | { type: 'work'; x: number; y: number };
+  | { type: 'work'; x: number; y: number; reach?: number };
 
 export interface Unit {
   id: number;
@@ -91,6 +91,8 @@ export interface Unit {
   bob: number;
   scanTimer: number;
   dustTimer: number;
+  /** Сколько секунд юнит не может сдвинуться с места из-за рельефа. */
+  stuckTimer: number;
   anchorX: number;
   anchorY: number;
   autoTargetId: number | null;
