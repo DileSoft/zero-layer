@@ -7,6 +7,8 @@ import {
   BRUSH_STAMP_SPACING,
   BUILDINGS,
   CELL,
+  COLLAPSE_FIRST,
+  COLLAPSE_INTERVAL,
   DIFFICULTY,
   ENERGY_PER_CELL,
   GRID_H,
@@ -14,6 +16,8 @@ import {
   HSCALE,
   MAX_CELL_SLOPE,
   MAX_ENERGY,
+  METEOR_FIRST,
+  METEOR_INTERVAL,
   MID_X,
   PAINT_MARK_LIFE,
   PLAYER_ID,
@@ -38,6 +42,7 @@ import type {
   DifficultyKey,
   GameStats,
   Marker,
+  Meteor,
   MouseState,
   PaintMark,
   Placement,
@@ -78,6 +83,7 @@ export class Game {
     gravity: number;
   }> = [];
   markers: Marker[] = [];
+  meteors: Meteor[] = [];
   blocked = new Uint8Array(GRID_W * GRID_H);
   /** Клетки, куда юниты не могут заехать из-за слишком крутого склона. */
   steep = new Uint8Array(GRID_W * GRID_H);
@@ -119,6 +125,8 @@ export class Game {
   private checkTimer = 0;
   private navRevision = -1;
   private navTimer = 0;
+  private nextCollapse = 0;
+  private nextMeteor = 0;
 
   constructor(difficulty: DifficultyKey = 'normal') {
     this.reset(difficulty);
@@ -158,6 +166,7 @@ export class Game {
     this.projectiles = [];
     this.particles = [];
     this.markers = [];
+    this.meteors = [];
     this.blocked = new Uint8Array(GRID_W * GRID_H);
     this.steep = new Uint8Array(GRID_W * GRID_H);
     this.nav = new Uint8Array(GRID_W * GRID_H);
@@ -176,6 +185,8 @@ export class Game {
     this.paintMarks = [];
     this.checkTimer = 0;
     this.navRevision = -1;
+    this.nextCollapse = COLLAPSE_FIRST + randRange(0, 8);
+    this.nextMeteor = METEOR_FIRST + randRange(0, 12);
 
     this.spawnInitial();
     this.rebuildBlocked();
@@ -1675,6 +1686,111 @@ export class Game {
     this.markers = this.markers.filter((m) => m.life > 0);
   }
 
+  /* ----------------------------- environment ----------------------------- */
+
+  private updateEnvironment(dt: number): void {
+    this.terrain.updateCracks(dt);
+
+    if (this.time >= this.nextCollapse) {
+      this.nextCollapse = this.time + randRange(COLLAPSE_INTERVAL[0], COLLAPSE_INTERVAL[1]);
+      this.triggerCollapse();
+    }
+
+    for (let i = this.meteors.length - 1; i >= 0; i--) {
+      const m = this.meteors[i];
+      if (this.time < m.impactAt) continue;
+      this.impactMeteor(m);
+      this.meteors.splice(i, 1);
+    }
+
+    if (this.time >= this.nextMeteor) {
+      this.nextMeteor = this.time + randRange(METEOR_INTERVAL[0], METEOR_INTERVAL[1]);
+      this.launchMeteor();
+    }
+  }
+
+  private randomTerrainPoint(margin: number): Vec {
+    return {
+      x: randRange(margin, WORLD_W - margin),
+      y: randRange(margin, WORLD_H - margin)
+    };
+  }
+
+  private triggerCollapse(): void {
+    const p = this.randomTerrainPoint(60);
+    const radius = randRange(32, 58);
+    const power = -randRange(0.45, 1.05);
+    this.terrain.addCircle(p.x, p.y, radius, power);
+    this.terrain.addCircle(
+      p.x + randRange(-radius * 0.5, radius * 0.5),
+      p.y + randRange(-radius * 0.5, radius * 0.5),
+      radius * 0.65,
+      power * 0.6
+    );
+    this.addParticles(p.x, p.y, 26, {
+      color: '#8a7458',
+      speed: 55,
+      life: 1.2,
+      size: 3.2,
+      gravity: 8
+    });
+    this.addParticles(p.x, p.y, 12, {
+      color: '#4d4438',
+      speed: 32,
+      life: 1.5,
+      size: 4,
+      gravity: -2
+    });
+    this.addMarker(p.x, p.y, 'move', '#c9a57a');
+    this.shake = Math.min(14, this.shake + 7);
+    this.sfx('collapse', p.x, p.y);
+    this.notify('Обвал грунта', true);
+  }
+
+  private launchMeteor(): void {
+    const p = this.randomTerrainPoint(84);
+    const radius = randRange(44, 68);
+    this.meteors.push({
+      id: nextId++,
+      x: p.x,
+      y: p.y,
+      startAt: this.time,
+      impactAt: this.time + 2.4,
+      radius,
+      power: randRange(1.1, 2.0)
+    });
+    this.sfx('meteorwarn', p.x, p.y);
+    this.notify('Метеорит на подходе', true);
+  }
+
+  private impactMeteor(m: Meteor): void {
+    this.terrain.addCircle(m.x, m.y, m.radius, m.power);
+    this.terrain.addCircle(
+      m.x + randRange(-14, 14),
+      m.y + randRange(-14, 14),
+      m.radius * 0.55,
+      m.power * 0.55
+    );
+    this.addParticles(m.x, m.y, 30, {
+      color: '#ffb066',
+      speed: 130,
+      life: 0.8,
+      size: 2.6,
+      gravity: 26
+    });
+    this.addParticles(m.x, m.y, 20, {
+      color: '#6b5a44',
+      speed: 70,
+      life: 1.4,
+      size: 3.6,
+      gravity: -3
+    });
+    this.addMarker(m.x, m.y, 'attack', '#ffb35a');
+    this.shake = Math.min(18, this.shake + 14);
+    this.sfx('meteor', m.x, m.y);
+    this.notify('Метеорит насыпал гору');
+  }
+
   /* --------------------------------- update ------------------------------ */
 
   update(dt: number): void {
@@ -1685,6 +1801,7 @@ export class Game {
     this.updateEconomy(dt);
     this.updateBrush(dt);
     this.updatePaintMarks(dt);
+    this.updateEnvironment(dt);
     this.navTimer -= dt;
     if (this.navTimer <= 0 && this.terrain.revision !== this.navRevision) {
       this.rebuildNav();

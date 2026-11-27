@@ -1,6 +1,9 @@
 import {
   BASE_POS,
   CELL,
+  CRACK_GROW_TIME,
+  CRACK_MAX_DELAY,
+  CRACK_MIN_DELAY,
   GRID_H,
   GRID_W,
   HEIGHT_MAX,
@@ -17,6 +20,10 @@ export class Terrain {
   readonly heights: Float32Array;
   readonly zero: Uint8Array;
   readonly zeroCount: [number, number] = [0, 0];
+  /** 0..1 — насколько клетка зерослоя покрыта трещинами. */
+  readonly crack: Float32Array;
+  /** Секунды до начала трещин после последнего выравнивания. */
+  readonly crackTimer: Float32Array;
   readonly seed: number;
   /** Растёт при каждом изменении рельефа — для пересборки навигации. */
   revision = 0;
@@ -27,8 +34,13 @@ export class Terrain {
     this.seed = Math.floor(seed);
     this.heights = new Float32Array(this.w * this.h);
     this.zero = new Uint8Array(this.w * this.h);
+    this.crack = new Float32Array(this.w * this.h);
+    this.crackTimer = new Float32Array(this.w * this.h);
     this.generate();
     this.recomputeAllZero();
+    for (let i = 0; i < this.zero.length; i++) {
+      if (this.zero[i]) this.crackTimer[i] = this.rollCrackDelay();
+    }
     this.markDirty(0, 0, this.w, this.h);
   }
 
@@ -157,6 +169,32 @@ export class Terrain {
 
   /* ------------------------------- mutations ----------------------------- */
 
+  private rollCrackDelay(): number {
+    return CRACK_MIN_DELAY + Math.random() * (CRACK_MAX_DELAY - CRACK_MIN_DELAY);
+  }
+
+  private touchCrack(i: number): void {
+    this.crack[i] = 0;
+    this.crackTimer[i] = this.rollCrackDelay();
+  }
+
+  /**
+   * Рост трещин на зерослое. Пока это визуальное старение слоя:
+   * клетка остаётся зерослоем, но выглядит повреждённой.
+   */
+  updateCracks(dt: number): void {
+    for (let i = 0; i < this.zero.length; i++) {
+      if (!this.zero[i]) continue;
+      if (this.crackTimer[i] > 0) {
+        this.crackTimer[i] -= dt;
+        if (this.crackTimer[i] <= 0) this.crack[i] = Math.max(this.crack[i], 0.02);
+        continue;
+      }
+      if (this.crack[i] >= 1) continue;
+      this.crack[i] = Math.min(1, this.crack[i] + dt / CRACK_GROW_TIME);
+    }
+  }
+
   addCircle(wx: number, wy: number, radius: number, delta: number): number {
     if (radius <= 0 || delta === 0) return 0;
     const r2 = radius * radius;
@@ -178,6 +216,7 @@ export class Terrain {
         const f = 1 - Math.sqrt(d2) / radius;
         const fall = f * f * (3 - 2 * f);
         const i = y * this.w + x;
+        this.touchCrack(i);
         const h = this.heights[i];
         const nh = clamp(h + delta * fall, HEIGHT_MIN, HEIGHT_MAX);
         if (nh !== h) {
@@ -225,6 +264,7 @@ export class Terrain {
         const step = stepMax * f;
         const i = y * this.w + x;
         const h = this.heights[i];
+        this.touchCrack(i);
         const diff = target - h;
         if (Math.abs(diff) < 0.0001) continue;
         const nh =
@@ -311,6 +351,10 @@ export class Terrain {
         const z = this.zeroAt(x, y) ? 1 : 0;
         if (this.zero[i] !== z) {
           this.zero[i] = z;
+          if (z) {
+            this.crack[i] = 0;
+            this.crackTimer[i] = this.rollCrackDelay();
+          }
           const half = x < this.w / 2 ? 0 : 1;
           this.zeroCount[half] += z ? 1 : -1;
         }

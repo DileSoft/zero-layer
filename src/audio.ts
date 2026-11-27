@@ -121,6 +121,24 @@ export class Audio {
         if (!this.can(name, 80)) return;
         this.noiseBurst(0.15, 0.08 * vol, 900);
         break;
+      case 'crack':
+        if (!this.can(name, 260)) return;
+        this.noiseBurst(0.09, 0.035 * vol, 1600);
+        this.blip(190, 90, 0.08, 0.02 * vol, 'triangle');
+        break;
+      case 'collapse':
+        if (!this.can(name, 150)) return;
+        this.noiseBurst(0.55, 0.2 * vol, 340);
+        this.blip(62, 26, 0.5, 0.1 * vol, 'sine');
+        break;
+      case 'meteorwarn':
+        this.blip(180, 760, 1.4, 0.07, 'sawtooth');
+        break;
+      case 'meteor':
+        if (!this.can(name, 200)) return;
+        this.noiseBurst(1.1, 0.32 * vol, 280);
+        this.blip(55, 20, 0.9, 0.18 * vol, 'sine');
+        break;
       case 'error':
         this.blip(140, 110, 0.16, 0.06, 'sawtooth');
         break;

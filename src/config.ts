@@ -40,6 +40,17 @@ export const PAINT_MARK_LIFE = 1.25;
 /** Насколько дальше радиуса работы стоит юнит, чтобы не попасть на свой же склон. */
 export const WORK_STANDOFF = 1.45;
 
+/** Трещины зерослоя: задержка после выравнивания и время роста. */
+export const CRACK_MIN_DELAY = 5;
+export const CRACK_MAX_DELAY = 15;
+export const CRACK_GROW_TIME = 12;
+
+/** Случайные события рельефа: обвалы и метеориты. */
+export const COLLAPSE_FIRST = 24;
+export const COLLAPSE_INTERVAL = [20, 45] as const;
+export const METEOR_FIRST = 35;
+export const METEOR_INTERVAL = [30, 55] as const;
+
 export const ENERGY_PER_CELL = 0.024;
 export const BASE_INCOME = 4;
 export const START_ENERGY = 150;

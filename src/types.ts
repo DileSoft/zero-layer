@@ -150,6 +150,17 @@ export interface PaintMark {
   color: string;
 }
 
+/** Метеорит, падающий с неба и насыпающий гору. */
+export interface Meteor {
+  id: number;
+  x: number;
+  y: number;
+  startAt: number;
+  impactAt: number;
+  radius: number;
+  power: number;
+}
+
 export interface Projectile {
   id: number;
   owner: TeamId;

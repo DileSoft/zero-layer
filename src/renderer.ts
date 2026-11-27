@@ -111,6 +111,13 @@ export class Renderer {
   private projectileVisuals = new Map<number, THREE.Group>();
   private markerVisuals = new Map<Marker, THREE.Mesh>();
   private paintVisuals = new Map<number, PaintVisual>();
+  private meteorVisuals = new Map<number, THREE.Group>();
+  private meteorGeo: THREE.IcosahedronGeometry;
+  private meteorMat: THREE.MeshBasicMaterial;
+  private crackGeo: THREE.BufferGeometry | null = null;
+  private crackLines: THREE.LineSegments | null = null;
+  private crackPositions: Float32Array | null = null;
+  private lastCrackVisual = -1;
   private workAreaVisuals = new Map<number, WorkAreaVisual>();
   private particleGeo: THREE.BufferGeometry;
   private particlePoints: THREE.Points;
@@ -305,6 +312,9 @@ export class Renderer {
       blending: THREE.AdditiveBlending,
       depthWrite: false
     });
+    this.meteorGeo = new THREE.IcosahedronGeometry(1, 1);
+    this.sharedGeos.add(this.meteorGeo);
+    this.meteorMat = new THREE.MeshBasicMaterial({ color: 0xffd28a });
 
     this.setupLights();
     this.setupGround();
@@ -662,6 +672,29 @@ export class Renderer {
     this.boundary = line;
     this.scene.add(line);
 
+    const cgeo = new THREE.BufferGeometry();
+    this.crackPositions = new Float32Array(12000 * 6);
+    cgeo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(this.crackPositions, 3)
+    );
+    cgeo.setDrawRange(0, 0);
+    this.crackGeo = cgeo;
+    const cracks = new THREE.LineSegments(
+      cgeo,
+      new THREE.LineBasicMaterial({
+        color: 0x0a0d0b,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false
+      })
+    );
+    cracks.frustumCulled = false;
+    cracks.renderOrder = 3;
+    this.crackLines = cracks;
+    this.scene.add(cracks);
+    this.lastCrackVisual = -1;
+
     this.updateTerrainMesh();
   }
 
@@ -695,6 +728,14 @@ export class Renderer {
       this.skirt.geometry.dispose();
       this.skirt = null;
     }
+    if (this.crackLines) {
+      this.scene.remove(this.crackLines);
+      this.crackLines.geometry.dispose();
+      (this.crackLines.material as THREE.Material).dispose();
+      this.crackLines = null;
+    }
+    this.crackGeo = null;
+    this.crackPositions = null;
   }
 
   private updateTerrainMesh(): void {
@@ -943,6 +984,8 @@ export class Renderer {
     this.syncParticles();
     this.syncMarkers();
     this.syncPaintMarks();
+    this.syncMeteors();
+    this.updateCrackVisual();
     this.syncWorkAreas();
     this.updateBrush();
     this.updateGhost();
@@ -1459,6 +1502,89 @@ export class Renderer {
     }
   }
 
+  /* ------------------------------ env visuals ---------------------------- */
+
+  private updateCrackVisual(): void {
+    if (this.game.time - this.lastCrackVisual < 0.12) return;
+    this.lastCrackVisual = this.game.time;
+    const pos = this.crackPositions;
+    const geo = this.crackGeo;
+    if (!pos || !geo) return;
+    const t = this.game.terrain;
+    const max = pos.length / 6;
+    let n = 0;
+
+    const put = (x0: number, y0: number, x1: number, y1: number): boolean => {
+      if (n >= max) return false;
+      pos[n * 6] = x0;
+      pos[n * 6 + 1] = t.heightAt(x0, y0) * HSCALE + 1.6;
+      pos[n * 6 + 2] = y0;
+      pos[n * 6 + 3] = x1;
+      pos[n * 6 + 4] = t.heightAt(x1, y1) * HSCALE + 1.6;
+      pos[n * 6 + 5] = y1;
+      n++;
+      return true;
+    };
+
+    for (let y = 0; y < GRID_H && n < max; y++) {
+      for (let x = 0; x < GRID_W && n < max; x++) {
+        if (!t.zero[y * GRID_W + x]) continue;
+        const c = t.crack[y * GRID_W + x];
+        if (c < 0.03) continue;
+        const cx = (x + 0.5) * CELL;
+        const cy = (y + 0.5) * CELL;
+        const seed = ((x * 73856093) ^ (y * 19349663)) >>> 0;
+        if (seed % 3 !== 0) continue;
+        const a = (seed % 6283) / 1000;
+        const len = 4 + c * 9;
+        const dx = Math.cos(a) * len * 0.5;
+        const dy = Math.sin(a) * len * 0.5;
+        put(cx - dx, cy - dy, cx + dx, cy + dy);
+      }
+    }
+
+    geo.setDrawRange(0, n * 2);
+    geo.attributes.position.needsUpdate = true;
+  }
+
+  private syncMeteors(): void {
+    const seen = new Set<number>();
+    for (const m of this.game.meteors) {
+      seen.add(m.id);
+      let group = this.meteorVisuals.get(m.id);
+      if (!group) {
+        group = new THREE.Group();
+        const core = new THREE.Mesh(this.meteorGeo, this.meteorMat);
+        core.scale.set(10, 10, 10);
+        group.add(core);
+        const glow = new THREE.Sprite(this.projectileSpriteMat);
+        glow.scale.set(62, 62, 1);
+        group.add(glow);
+        const trail = new THREE.Sprite(this.projectileSpriteMat);
+        trail.scale.set(20, 110, 1);
+        trail.position.y = 55;
+        group.add(trail);
+        this.meteorVisuals.set(m.id, group);
+        this.scene.add(group);
+      }
+      const p = clamp(
+        (this.game.time - m.startAt) / Math.max(0.01, m.impactAt - m.startAt),
+        0,
+        1
+      );
+      const drop = 480 * (1 - p) * (1 - p);
+      group.position.set(m.x, 12 + drop, m.y);
+      const scale = 0.8 + p * 0.6;
+      group.scale.set(scale, scale, scale);
+    }
+    for (const [id, group] of this.meteorVisuals) {
+      if (!seen.has(id)) {
+        this.removeObject(group);
+        this.meteorVisuals.delete(id);
+      }
+    }
+  }
+
   /* ------------------------------ paint marks ---------------------------- */
 
   private syncPaintMarks(): void {
@@ -1669,6 +1795,27 @@ export class Renderer {
       }
     }
 
+    for (const m of game.meteors) {
+      const h = game.terrain.heightAt(m.x, m.y) * HSCALE;
+      const p = this.projectPoint(m.x, m.y, h + 2);
+      if (p.x < -80 || p.y < -80 || p.x > this.w + 80 || p.y > this.h + 80) continue;
+      const prog = clamp(
+        (game.time - m.startAt) / Math.max(0.01, m.impactAt - m.startAt),
+        0,
+        1
+      );
+      ctx.strokeStyle = 'rgba(255,150,80,0.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 12 + prog * 22, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,210,140,0.45)';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 18 + prog * 26, 0, Math.PI * 2);
+      ctx.stroke();
+      this.drawLabel(p.x, p.y - 30, 'МЕТЕОРИТ', '#ffb35a');
+    }
+
     if (this.dragBox) {
       const b = this.dragBox;
       const x = Math.min(b.x0, b.x1);
@@ -1873,6 +2020,8 @@ export class Renderer {
       vis.mat.dispose();
     }
     this.paintVisuals.clear();
+    for (const group of this.meteorVisuals.values()) this.removeObject(group);
+    this.meteorVisuals.clear();
     for (const vis of this.workAreaVisuals.values()) {
       this.removeObject(vis.group);
       for (const m of vis.mats) m.dispose();
