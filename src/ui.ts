@@ -219,6 +219,7 @@ export class UI {
     this.gameover.classList.add('hidden');
     this.help.classList.add('hidden');
     this.hud.classList.remove('hidden');
+    this.toasts.innerHTML = '';
     this.helpOpen = false;
     this.panelSig = '';
     this.panelContent.innerHTML = '';
@@ -241,6 +242,7 @@ export class UI {
   restartUI(): void {
     this.gameover.classList.add('hidden');
     this.hud.classList.remove('hidden');
+    this.toasts.innerHTML = '';
     this.panelSig = '';
     if (this.gameOverTimer != null) {
       clearTimeout(this.gameOverTimer);
@@ -391,8 +393,8 @@ export class UI {
       const bad = !game.placement.valid;
       this.banner.classList.remove('hidden');
       this.banner.classList.toggle('bad', bad);
-      const reason = bad ? `<span class="hint">${game.placement.reason}</span>` : '';
-      this.banner.innerHTML = `РАЗМЕЩЕНИЕ · ${def.name.toUpperCase()}<span class="hint">ЛКМ поставить · ПКМ отмена</span>${reason}`;
+      const reason = bad ? `<span class="hint">· ${game.placement.reason}</span>` : '';
+      this.banner.innerHTML = `РАЗМЕЩЕНИЕ · ${def.name.toUpperCase()}<span class="hint">· ЛКМ поставить · ПКМ отмена</span>${reason}`;
       return;
     }
     if (game.paused && game.state === 'playing' && !this.helpOpen) {
@@ -405,7 +407,7 @@ export class UI {
       const def = TOOLS[game.activeTool];
       this.banner.classList.remove('hidden');
       this.banner.classList.remove('bad');
-      this.banner.innerHTML = `ИНСТРУМЕНТ · ${def.name.toUpperCase()}<span class="hint">ЛКМ применить · ПКМ / Esc выйти</span><span class="hint">${def.cost} E</span>`;
+      this.banner.innerHTML = `ИНСТРУМЕНТ · ${def.name.toUpperCase()}<span class="hint">· ЛКМ применить · ПКМ / Esc выйти</span><span class="hint">· ${def.cost} E</span>`;
       return;
     }
     this.banner.classList.add('hidden');
@@ -482,7 +484,7 @@ export class UI {
     this.panelContent.innerHTML = `
       <div class="panel-empty">
         <div class="ph-title">КОМАНДОВАНИЕ</div>
-        <div class="ph-sub">Выбери базу — откроется стройка. Выбери завод — производство юнитов. Инструменты терраформирования слева (Q / E / R) — только на своей половине.</div>
+        <div class="ph-sub">Выбери базу — откроется стройка. Выбери завод — производство юнитов. Инструменты терраформирования справа (Q / E / R) — только на своей половине.</div>
         <div class="panel-actions" style="margin-top:2px">
           <button class="action" data-action="select-army">
             <span class="emblem" style="--c:#263c38">A</span>

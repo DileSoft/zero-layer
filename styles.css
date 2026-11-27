@@ -199,7 +199,7 @@ button {
 
 #toolbar {
   position: absolute;
-  left: 16px;
+  right: 16px;
   top: 50%;
   transform: translateY(-50%);
   width: 152px;
@@ -1132,7 +1132,7 @@ button {
   }
   #toolbar {
     width: 128px;
-    left: 10px;
+    right: 10px;
   }
   .tool-note {
     display: none;

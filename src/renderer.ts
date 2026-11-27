@@ -1,21 +1,29 @@
+import * as THREE from 'three';
 import {
   BASE_POS,
+  BUILDINGS,
   CELL,
   GRID_H,
   GRID_W,
   MID_X,
   TEAMS,
+  TOOLS,
   UNITS,
   WORLD_H,
   WORLD_W
 } from './config';
 import type { Game } from './game';
-import type { Building, Rect, Unit } from './types';
+import type { Building, Marker, Unit } from './types';
 import { clamp, lerp } from './utils';
 
-const LIGHT_X = -0.52;
-const LIGHT_Y = -0.58;
-const LIGHT_Z = 0.63;
+const HSCALE = 22;
+const BASE_VIEW = 780;
+const PITCH = THREE.MathUtils.degToRad(46);
+const CAM_DIST = 1150;
+const SKIRT_BOTTOM = -72;
+
+const VW = GRID_W + 1;
+const VH = GRID_H + 1;
 
 interface DragBox {
   x0: number;
@@ -24,9 +32,21 @@ interface DragBox {
   y1: number;
 }
 
+interface BuildingVisual {
+  group: THREE.Group;
+  body: THREE.Group;
+  ring: THREE.Mesh;
+}
+
+interface UnitVisual {
+  group: THREE.Group;
+  ring: THREE.Mesh;
+  workRing: THREE.Mesh;
+}
+
 export class Renderer {
   readonly canvas: HTMLCanvasElement;
-  readonly ctx: CanvasRenderingContext2D;
+  readonly overlay: HTMLCanvasElement;
   game: Game;
 
   w = 800;
@@ -35,28 +55,422 @@ export class Renderer {
 
   dragBox: DragBox | null = null;
 
-  private terrainCanvas: HTMLCanvasElement;
-  private tctx: CanvasRenderingContext2D;
+  private three: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.OrthographicCamera;
+  private raycaster = new THREE.Raycaster();
+  private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private overlayCtx: CanvasRenderingContext2D;
+  private pointerNdc = new THREE.Vector2();
+  private planeHit = new THREE.Vector3();
+  private projectVec = new THREE.Vector3();
+
+  private terrainMesh: THREE.Mesh | null = null;
+  private terrainGeo: THREE.BufferGeometry | null = null;
+  private terrainPositions: Float32Array | null = null;
+  private terrainColors: Float32Array | null = null;
   private terrainRef: unknown = null;
+  private vertexHeights = new Float32Array(VW * VH);
+
+  private zeroPoints: THREE.Points | null = null;
+  private zeroGeo: THREE.BufferGeometry | null = null;
+  private zeroPositions: Float32Array | null = null;
+  private zeroColors: Float32Array | null = null;
+
+  private boundary: THREE.Line | null = null;
+  private skirt: THREE.Mesh | null = null;
+  private skirtMat: THREE.MeshStandardMaterial;
+
+  private terrainMat: THREE.MeshStandardMaterial;
+  private zeroMat: THREE.PointsMaterial;
+  private hullMat: THREE.MeshStandardMaterial;
+  private teamMats: THREE.MeshStandardMaterial[] = [];
+  private teamDarkMats: THREE.MeshStandardMaterial[] = [];
+  private teamRingMats: THREE.MeshBasicMaterial[] = [];
+  private glowMats: THREE.MeshBasicMaterial[] = [];
+  private typeMats = new Map<string, THREE.MeshStandardMaterial>();
+  private selectMat: THREE.MeshBasicMaterial;
+  private workMats = new Map<string, THREE.MeshBasicMaterial>();
+  private markMatBase: THREE.MeshBasicMaterial;
+
+  private buildingVisuals = new Map<number, BuildingVisual>();
+  private unitVisuals = new Map<number, UnitVisual>();
+  private projectileVisuals = new Map<number, THREE.Group>();
+  private markerVisuals = new Map<Marker, THREE.Mesh>();
+  private particleGeo: THREE.BufferGeometry;
+  private particlePoints: THREE.Points;
+  private particlePos: Float32Array;
+  private particleCol: Float32Array;
+  private particleCapacity = 800;
+
+  private brushGroup!: THREE.Group;
+  private brushFillMat!: THREE.MeshBasicMaterial;
+  private brushRingMat!: THREE.MeshBasicMaterial;
+
+  private ghostGroup!: THREE.Group;
+  private ghostFill!: THREE.Mesh;
+  private ghostEdges!: THREE.LineSegments;
+  private ghostRing!: THREE.Mesh;
+  private ghostFillMat!: THREE.MeshBasicMaterial;
+  private ghostEdgeMat!: THREE.LineBasicMaterial;
+  private ghostRingMat!: THREE.MeshBasicMaterial;
+
+  private glowTexture: THREE.CanvasTexture;
+  private projectileCoreGeo: THREE.SphereGeometry;
+  private projectileCoreMat: THREE.MeshBasicMaterial;
+  private projectileSpriteMat: THREE.SpriteMaterial;
+  private sharedGeos = new Set<THREE.BufferGeometry>();
+
+  private teamRgb: Array<[number, number, number]> = [];
+  private teamLinear: THREE.Color[] = [];
+
+  private miniCanvas: HTMLCanvasElement;
+  private miniCtx: CanvasRenderingContext2D;
+  private miniImage: ImageData;
+
+  private colorCache = new Map<string, THREE.Color>();
+  private srgbLut = new Float32Array(256);
 
   constructor(canvas: HTMLCanvasElement, game: Game) {
     this.canvas = canvas;
     this.game = game;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas 2D context unavailable');
-    this.ctx = ctx;
-    this.terrainCanvas = document.createElement('canvas');
-    this.terrainCanvas.width = WORLD_W;
-    this.terrainCanvas.height = WORLD_H;
-    const tctx = this.terrainCanvas.getContext('2d');
-    if (!tctx) throw new Error('Canvas 2D context unavailable');
-    this.tctx = tctx;
+    const overlay = document.getElementById('overlay') as HTMLCanvasElement | null;
+    if (!overlay) throw new Error('Overlay canvas missing');
+    this.overlay = overlay;
+    const octx = overlay.getContext('2d');
+    if (!octx) throw new Error('Overlay 2D context unavailable');
+    this.overlayCtx = octx;
+
+    for (let i = 0; i < 256; i++) {
+      const c = i / 255;
+      this.srgbLut[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+    for (const team of TEAMS) {
+      const hex = parseInt(team.color.replace('#', ''), 16);
+      this.teamRgb.push([(hex >> 16) & 255, (hex >> 8) & 255, hex & 255]);
+      this.teamLinear.push(new THREE.Color(team.color));
+    }
+
+    this.three = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    this.three.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.three.shadowMap.enabled = true;
+    this.three.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.three.toneMapping = THREE.ACESFilmicToneMapping;
+    this.three.toneMappingExposure = 1.25;
+    this.three.outputColorSpace = THREE.SRGBColorSpace;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#050a0b');
+    this.scene.fog = new THREE.FogExp2(0x050a0b, 0.00022);
+
+    this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 4000);
+
+    this.terrainMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      flatShading: true,
+      roughness: 0.98,
+      metalness: 0.03,
+      emissive: new THREE.Color(0x0a1816),
+      emissiveIntensity: 0.12
+    });
+    this.zeroMat = new THREE.PointsMaterial({
+      size: 2.9,
+      sizeAttenuation: false,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.88,
+      depthWrite: false
+    });
+    this.hullMat = new THREE.MeshStandardMaterial({
+      color: 0x2a4042,
+      roughness: 0.7,
+      metalness: 0.3
+    });
+    this.skirtMat = new THREE.MeshStandardMaterial({
+      color: 0x081214,
+      roughness: 1,
+      metalness: 0.05,
+      side: THREE.DoubleSide
+    });
+
+    for (const team of TEAMS) {
+      this.teamMats.push(
+        new THREE.MeshStandardMaterial({
+          color: new THREE.Color(team.color),
+          emissive: new THREE.Color(team.color),
+          emissiveIntensity: 0.16,
+          roughness: 0.5,
+          metalness: 0.4
+        })
+      );
+      this.glowMats.push(
+        new THREE.MeshBasicMaterial({
+          color: new THREE.Color(team.color),
+          transparent: true,
+          opacity: 0.55,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false
+        })
+      );
+      this.teamRingMats.push(
+        new THREE.MeshBasicMaterial({
+          color: new THREE.Color(team.color).multiplyScalar(0.7),
+          transparent: true,
+          opacity: 0.78,
+          depthWrite: false,
+          side: THREE.DoubleSide
+        })
+      );
+      this.teamDarkMats.push(
+        new THREE.MeshStandardMaterial({
+          color: new THREE.Color(team.color).multiplyScalar(0.32),
+          emissive: new THREE.Color(team.color),
+          emissiveIntensity: 0.08,
+          roughness: 0.6,
+          metalness: 0.35
+        })
+      );
+    }
+
+    for (const key of Object.keys(UNITS) as Array<keyof typeof UNITS>) {
+      const def = UNITS[key];
+      this.typeMats.set(
+        key,
+        new THREE.MeshStandardMaterial({
+          color: new THREE.Color(def.color),
+          emissive: new THREE.Color(def.color),
+          emissiveIntensity: 0.22,
+          roughness: 0.55,
+          metalness: 0.3
+        })
+      );
+      this.workMats.set(
+        key,
+        new THREE.MeshBasicMaterial({
+          color: new THREE.Color(def.color),
+          transparent: true,
+          opacity: 0.85,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false
+        })
+      );
+    }
+
+    this.selectMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.8,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    this.markMatBase = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.8,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+
+    this.glowTexture = this.makeGlowTexture();
+    this.projectileCoreGeo = new THREE.SphereGeometry(2.6, 10, 10);
+    this.sharedGeos.add(this.projectileCoreGeo);
+    this.projectileCoreMat = new THREE.MeshBasicMaterial({ color: 0xffe3b0 });
+    this.projectileSpriteMat = new THREE.SpriteMaterial({
+      map: this.glowTexture,
+      color: 0xffc26a,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+
+    this.setupLights();
+    this.setupGround();
+    this.createBrush();
+    this.createGhost();
+
+    this.particleGeo = new THREE.BufferGeometry();
+    this.particlePos = new Float32Array(this.particleCapacity * 3);
+    this.particleCol = new Float32Array(this.particleCapacity * 3);
+    this.particleGeo.setAttribute('position', new THREE.BufferAttribute(this.particlePos, 3));
+    this.particleGeo.setAttribute('color', new THREE.BufferAttribute(this.particleCol, 3));
+    this.particleGeo.setDrawRange(0, 0);
+    this.particlePoints = new THREE.Points(
+      this.particleGeo,
+      new THREE.PointsMaterial({
+        size: 3.2,
+        sizeAttenuation: false,
+        vertexColors: true,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      })
+    );
+    this.particlePoints.frustumCulled = false;
+    this.scene.add(this.particlePoints);
+
+    this.miniCanvas = document.createElement('canvas');
+    this.miniCanvas.width = GRID_W;
+    this.miniCanvas.height = GRID_H;
+    const mctx = this.miniCanvas.getContext('2d');
+    if (!mctx) throw new Error('Minimap context unavailable');
+    this.miniCtx = mctx;
+    this.miniImage = this.miniCtx.createImageData(GRID_W, GRID_H);
+
     this.resize();
     window.addEventListener('resize', () => this.resize());
+    this.ensureTerrain();
   }
 
+  /* -------------------------------- setup -------------------------------- */
+
+  private setupLights(): void {
+    const hemi = new THREE.HemisphereLight(0x93dfe4, 0x081012, 0.72);
+    this.scene.add(hemi);
+
+    const sun = new THREE.DirectionalLight(0xfff0d8, 4);
+    sun.position.set(-480, 760, -360);
+    sun.target.position.set(WORLD_W / 2, 0, WORLD_H / 2);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.left = -820;
+    sun.shadow.camera.right = 820;
+    sun.shadow.camera.top = 820;
+    sun.shadow.camera.bottom = -820;
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 2400;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.7;
+    this.scene.add(sun);
+    this.scene.add(sun.target);
+
+    const fill = new THREE.DirectionalLight(0x4fa3b3, 0.55);
+    fill.position.set(620, 320, 720);
+    this.scene.add(fill);
+    this.scene.add(fill.target);
+  }
+
+  private setupGround(): void {
+    const plane = new THREE.Mesh(
+      new THREE.PlaneGeometry(4200, 4200),
+      new THREE.MeshStandardMaterial({ color: 0x030708, roughness: 1, metalness: 0 })
+    );
+    plane.rotation.x = -Math.PI / 2;
+    plane.position.set(WORLD_W / 2, -74, WORLD_H / 2);
+    plane.receiveShadow = true;
+    this.scene.add(plane);
+
+    const grid = new THREE.GridHelper(4200, 105, 0x155048, 0x0b2a27);
+    const gridMat = grid.material as THREE.Material;
+    gridMat.transparent = true;
+    gridMat.opacity = 0.22;
+    gridMat.depthWrite = false;
+    grid.position.set(WORLD_W / 2, -73.5, WORLD_H / 2);
+    this.scene.add(grid);
+  }
+
+  private createBrush(): void {
+    this.brushFillMat = new THREE.MeshBasicMaterial({
+      color: 0x6ff5ff,
+      transparent: true,
+      opacity: 0.075,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide
+    });
+    this.brushRingMat = new THREE.MeshBasicMaterial({
+      color: 0x6ff5ff,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide
+    });
+    const fill = new THREE.Mesh(new THREE.CircleGeometry(1, 48), this.brushFillMat);
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.94, 1, 64), this.brushRingMat);
+    fill.rotation.x = -Math.PI / 2;
+    ring.rotation.x = -Math.PI / 2;
+    this.brushGroup = new THREE.Group();
+    this.brushGroup.add(fill);
+    this.brushGroup.add(ring);
+    this.brushGroup.renderOrder = 50;
+    this.brushGroup.visible = false;
+    this.scene.add(this.brushGroup);
+  }
+
+  private createGhost(): void {
+    this.ghostFillMat = new THREE.MeshBasicMaterial({
+      color: 0x3ef0c5,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide
+    });
+    this.ghostEdgeMat = new THREE.LineBasicMaterial({
+      color: 0x3ef0c5,
+      transparent: true,
+      opacity: 0.95,
+      depthTest: false
+    });
+    this.ghostRingMat = new THREE.MeshBasicMaterial({
+      color: 0x3ef0c5,
+      transparent: true,
+      opacity: 0.8,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide
+    });
+    this.ghostFill = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      this.ghostFillMat
+    );
+    this.ghostEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
+      this.ghostEdgeMat
+    );
+    this.ghostRing = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 48), this.ghostRingMat);
+    this.ghostRing.rotation.x = -Math.PI / 2;
+    this.ghostGroup = new THREE.Group();
+    this.ghostGroup.add(this.ghostFill);
+    this.ghostGroup.add(this.ghostEdges);
+    this.ghostGroup.add(this.ghostRing);
+    this.ghostGroup.renderOrder = 40;
+    this.ghostGroup.visible = false;
+    this.scene.add(this.ghostGroup);
+  }
+
+  private makeGlowTexture(): THREE.CanvasTexture {
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      const g = ctx.createRadialGradient(32, 32, 1, 32, 32, 32);
+      g.addColorStop(0, 'rgba(255,255,255,0.95)');
+      g.addColorStop(0.25, 'rgba(255,230,180,0.55)');
+      g.addColorStop(0.65, 'rgba(255,170,90,0.14)');
+      g.addColorStop(1, 'rgba(255,150,80,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 64, 64);
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  /* -------------------------------- camera ------------------------------- */
+
   onGameReset(): void {
+    this.clearEntities();
+    this.disposeTerrain();
     this.terrainRef = null;
+    this.dragBox = null;
     this.ensureTerrain();
     this.fitCamera();
   }
@@ -65,764 +479,938 @@ export class Renderer {
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
     this.w = window.innerWidth;
     this.h = window.innerHeight;
-    this.canvas.width = Math.floor(this.w * this.dpr);
-    this.canvas.height = Math.floor(this.h * this.dpr);
+    this.three.setPixelRatio(this.dpr);
+    this.three.setSize(this.w, this.h, false);
+    this.overlay.width = Math.floor(this.w * this.dpr);
+    this.overlay.height = Math.floor(this.h * this.dpr);
     this.clampCamera();
+    this.updateCamera();
   }
 
   fitCamera(): void {
-    const fit = Math.min(this.w / WORLD_W, this.h / WORLD_H) * 0.92;
-    this.game.camera.zoom = clamp(fit * 1.45, 0.85, 1.2);
-    this.game.camera.x = BASE_POS[0].x + 210;
-    this.game.camera.y = WORLD_H / 2;
+    const cam = this.game.camera;
+    cam.zoom = 1.45;
+    cam.x = BASE_POS[0].x + 200;
+    cam.y = WORLD_H / 2;
     this.clampCamera();
   }
 
   clampCamera(): void {
     const cam = this.game.camera;
-    const halfW = this.w / (2 * cam.zoom);
-    const halfH = this.h / (2 * cam.zoom);
-    const margin = 90;
-    if (WORLD_W <= halfW * 2) {
-      cam.x = WORLD_W / 2;
-    } else {
-      cam.x = clamp(cam.x, halfW - margin, WORLD_W - halfW + margin);
-    }
-    if (WORLD_H <= halfH * 2) {
-      cam.y = WORLD_H / 2;
-    } else {
-      cam.y = clamp(cam.y, halfH - margin, WORLD_H - halfH + margin);
-    }
+    const aspect = this.w / Math.max(1, this.h);
+    cam.zoom = clamp(cam.zoom, 0.55, 3.2);
+    const viewW = (BASE_VIEW * aspect) / cam.zoom;
+    const viewH = BASE_VIEW / cam.zoom / Math.sin(PITCH);
+    const margin = 70;
+    if (viewW >= WORLD_W) cam.x = WORLD_W / 2;
+    else cam.x = clamp(cam.x, viewW / 2 - margin, WORLD_W - viewW / 2 + margin);
+    if (viewH >= WORLD_H) cam.y = WORLD_H / 2;
+    else cam.y = clamp(cam.y, viewH / 2 - margin, WORLD_H - viewH / 2 + margin);
+  }
+
+  private updateCamera(): void {
+    const cam = this.game.camera;
+    const aspect = this.w / Math.max(1, this.h);
+    const viewH = BASE_VIEW / cam.zoom;
+    const viewW = viewH * aspect;
+    const camera = this.camera;
+    camera.left = -viewW / 2;
+    camera.right = viewW / 2;
+    camera.top = viewH / 2;
+    camera.bottom = -viewH / 2;
+    camera.near = 1;
+    camera.far = 4000;
+    camera.updateProjectionMatrix();
+
+    const shake = this.game.shake;
+    const sx = shake > 0 ? Math.sin(this.game.time * 63 + 1.7) * shake * 0.7 : 0;
+    const sz = shake > 0 ? Math.cos(this.game.time * 57 + 0.4) * shake * 0.7 : 0;
+    const tx = cam.x + sx;
+    const tz = cam.y + sz;
+    camera.position.set(tx, Math.sin(PITCH) * CAM_DIST, tz + Math.cos(PITCH) * CAM_DIST);
+    camera.lookAt(tx, 0, tz);
+    camera.updateMatrixWorld();
   }
 
   screenToWorld(sx: number, sy: number): { x: number; y: number } {
-    const cam = this.game.camera;
-    return {
-      x: (sx - this.w / 2) / cam.zoom + cam.x,
-      y: (sy - this.h / 2) / cam.zoom + cam.y
-    };
+    this.updateCamera();
+    this.pointerNdc.set((sx / this.w) * 2 - 1, -(sy / this.h) * 2 + 1);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    if (this.terrainMesh) {
+      const hits = this.raycaster.intersectObject(this.terrainMesh, false);
+      if (hits.length > 0) {
+        return { x: hits[0].point.x, y: hits[0].point.z };
+      }
+    }
+    const target = this.planeHit.set(0, 0, 0);
+    const hit = this.raycaster.ray.intersectPlane(this.groundPlane, target);
+    if (hit) return { x: hit.x, y: hit.z };
+    return { x: this.game.camera.x, y: this.game.camera.y };
   }
 
   worldToScreen(wx: number, wy: number): { x: number; y: number } {
-    const cam = this.game.camera;
+    this.updateCamera();
+    const h = this.game.terrain.heightAt(wx, wy) * HSCALE;
+    const p = this.projectPoint(wx, wy, h);
+    return { x: p.x, y: p.y };
+  }
+
+  private projectPoint(wx: number, wy: number, y: number): { x: number; y: number; z: number } {
+    this.projectVec.set(wx, y, wy).project(this.camera);
     return {
-      x: (wx - cam.x) * cam.zoom + this.w / 2,
-      y: (wy - cam.y) * cam.zoom + this.h / 2
+      x: (this.projectVec.x * 0.5 + 0.5) * this.w,
+      y: (-this.projectVec.y * 0.5 + 0.5) * this.h,
+      z: this.projectVec.z
     };
   }
 
+  /* ------------------------------- terrain ------------------------------- */
+
   private ensureTerrain(): void {
-    if (this.terrainRef === this.game.terrain) return;
-    this.terrainRef = this.game.terrain;
-    this.tctx.clearRect(0, 0, WORLD_W, WORLD_H);
-    this.game.terrain.markDirty(0, 0, GRID_W, GRID_H);
+    const t = this.game.terrain;
+    if (this.terrainRef === t && this.terrainMesh) return;
+    this.disposeTerrain();
+    this.terrainRef = t;
+
+    const geo = new THREE.BufferGeometry();
+    this.terrainPositions = new Float32Array(VW * VH * 3);
+    this.terrainColors = new Float32Array(VW * VH * 3);
+    geo.setAttribute('position', new THREE.BufferAttribute(this.terrainPositions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(this.terrainColors, 3));
+
+    const indices = new Uint32Array(GRID_W * GRID_H * 6);
+    let k = 0;
+    for (let y = 0; y < GRID_H; y++) {
+      for (let x = 0; x < GRID_W; x++) {
+        const a = y * VW + x;
+        const b = a + 1;
+        const c = a + VW;
+        const d = c + 1;
+        indices[k++] = a;
+        indices[k++] = c;
+        indices[k++] = b;
+        indices[k++] = b;
+        indices[k++] = c;
+        indices[k++] = d;
+      }
+    }
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.computeVertexNormals();
+    geo.boundingSphere = new THREE.Sphere(
+      new THREE.Vector3(WORLD_W / 2, 0, WORLD_H / 2),
+      2200
+    );
+
+    this.terrainGeo = geo;
+    const mesh = new THREE.Mesh(geo, this.terrainMat);
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    this.terrainMesh = mesh;
+    this.scene.add(mesh);
+
+    const zgeo = new THREE.BufferGeometry();
+    this.zeroPositions = new Float32Array(GRID_W * GRID_H * 3);
+    this.zeroColors = new Float32Array(GRID_W * GRID_H * 3);
+    zgeo.setAttribute('position', new THREE.BufferAttribute(this.zeroPositions, 3));
+    zgeo.setAttribute('color', new THREE.BufferAttribute(this.zeroColors, 3));
+    zgeo.boundingSphere = new THREE.Sphere(
+      new THREE.Vector3(WORLD_W / 2, 0, WORLD_H / 2),
+      2200
+    );
+    this.zeroGeo = zgeo;
+    const points = new THREE.Points(zgeo, this.zeroMat);
+    points.frustumCulled = false;
+    points.renderOrder = 2;
+    this.zeroPoints = points;
+    this.scene.add(points);
+
+    const bgeo = new THREE.BufferGeometry();
+    bgeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    const line = new THREE.Line(
+      bgeo,
+      new THREE.LineBasicMaterial({
+        color: 0x5cf5d2,
+        transparent: true,
+        opacity: 0.3,
+        depthWrite: false
+      })
+    );
+    this.boundary = line;
+    this.scene.add(line);
+
+    this.updateTerrainMesh();
+  }
+
+  private disposeTerrain(): void {
+    if (this.terrainMesh) {
+      this.scene.remove(this.terrainMesh);
+      this.terrainMesh.geometry.dispose();
+      this.terrainMesh = null;
+    }
+    this.terrainGeo = null;
+    this.terrainPositions = null;
+    this.terrainColors = null;
+
+    if (this.zeroPoints) {
+      this.scene.remove(this.zeroPoints);
+      this.zeroPoints.geometry.dispose();
+      this.zeroPoints = null;
+    }
+    this.zeroGeo = null;
+    this.zeroPositions = null;
+    this.zeroColors = null;
+
+    if (this.boundary) {
+      this.scene.remove(this.boundary);
+      this.boundary.geometry.dispose();
+      (this.boundary.material as THREE.Material).dispose();
+      this.boundary = null;
+    }
+    if (this.skirt) {
+      this.scene.remove(this.skirt);
+      this.skirt.geometry.dispose();
+      this.skirt = null;
+    }
+  }
+
+  private updateTerrainMesh(): void {
+    const t = this.game.terrain;
+    const pos = this.terrainPositions;
+    const col = this.terrainColors;
+    if (!pos || !col || !this.terrainGeo) return;
+
+    for (let j = 0; j < VH; j++) {
+      for (let i = 0; i < VW; i++) {
+        let sum = 0;
+        let n = 0;
+        for (let dy = -1; dy <= 0; dy++) {
+          for (let dx = -1; dx <= 0; dx++) {
+            const cx = i + dx;
+            const cy = j + dy;
+            if (cx >= 0 && cy >= 0 && cx < GRID_W && cy < GRID_H) {
+              sum += t.get(cx, cy);
+              n++;
+            }
+          }
+        }
+        const h = n > 0 ? sum / n : 0;
+        this.vertexHeights[j * VW + i] = h;
+        const p = (j * VW + i) * 3;
+        pos[p] = i * CELL;
+        pos[p + 1] = h * HSCALE;
+        pos[p + 2] = j * CELL;
+      }
+    }
+
+    const half = GRID_W / 2;
+    for (let j = 0; j < VH; j++) {
+      for (let i = 0; i < VW; i++) {
+        const idx = j * VW + i;
+        const h = this.vertexHeights[idx];
+        const hq = Math.round(h * 2) / 2;
+        let r: number;
+        let g: number;
+        let b: number;
+        if (hq <= 0) {
+          const u = clamp((hq + 2.2) / 2.2, 0, 1);
+          r = lerp(12, 48, u);
+          g = lerp(20, 66, u);
+          b = lerp(27, 66, u);
+        } else {
+          const u = clamp(hq / 2.2, 0, 1);
+          r = lerp(48, 170, u);
+          g = lerp(66, 166, u);
+          b = lerp(66, 133, u);
+        }
+
+        const rightHalf = i > half;
+        const tint = rightHalf ? [1.1, 0.93, 0.86] : [0.9, 1.03, 1.05];
+        r *= tint[0];
+        g *= tint[1];
+        b *= tint[2];
+
+        let zeroN = 0;
+        let cellN = 0;
+        for (let dy = -1; dy <= 0; dy++) {
+          for (let dx = -1; dx <= 0; dx++) {
+            const cx = i + dx;
+            const cy = j + dy;
+            if (cx < 0 || cy < 0 || cx >= GRID_W || cy >= GRID_H) continue;
+            cellN++;
+            if (t.zero[cy * GRID_W + cx]) zeroN++;
+          }
+        }
+        const zf = cellN > 0 ? zeroN / cellN : 0;
+        if (zf > 0) {
+          const zc = this.teamRgb[rightHalf ? 1 : 0];
+          r = lerp(r, zc[0], zf * 0.26);
+          g = lerp(g, zc[1], zf * 0.26);
+          b = lerp(b, zc[2], zf * 0.26);
+        }
+
+        col[idx * 3] = this.srgbLut[clamp(Math.round(r), 0, 255)];
+        col[idx * 3 + 1] = this.srgbLut[clamp(Math.round(g), 0, 255)];
+        col[idx * 3 + 2] = this.srgbLut[clamp(Math.round(b), 0, 255)];
+      }
+    }
+
+    this.terrainGeo.attributes.position.needsUpdate = true;
+    this.terrainGeo.attributes.color.needsUpdate = true;
+    this.terrainGeo.computeVertexNormals();
+
+    this.updateZeroPoints(t);
+    this.updateBoundary(t);
+    this.updateSkirt();
+    this.paintMinimap(t);
+  }
+
+  private updateZeroPoints(t: Game['terrain']): void {
+    const pos = this.zeroPositions;
+    const col = this.zeroColors;
+    if (!pos || !col || !this.zeroGeo) return;
+
+    let n = 0;
+    for (let y = 0; y < GRID_H; y++) {
+      for (let x = 0; x < GRID_W; x++) {
+        const i = y * GRID_W + x;
+        if (!t.zero[i]) continue;
+        const h = t.get(x, y);
+        pos[n * 3] = (x + 0.5) * CELL;
+        pos[n * 3 + 1] = h * HSCALE + 1.6;
+        pos[n * 3 + 2] = (y + 0.5) * CELL;
+        const c = this.teamLinear[x < GRID_W / 2 ? 0 : 1];
+        col[n * 3] = c.r;
+        col[n * 3 + 1] = c.g;
+        col[n * 3 + 2] = c.b;
+        n++;
+      }
+    }
+    this.zeroGeo.setDrawRange(0, n);
+    this.zeroGeo.attributes.position.needsUpdate = true;
+    this.zeroGeo.attributes.color.needsUpdate = true;
+  }
+
+  private updateBoundary(t: Game['terrain']): void {
+    if (!this.boundary) return;
+    const step = 8;
+    const pts: number[] = [];
+    for (let z = 0; z <= WORLD_H; z += step) {
+      const h = t.heightAt(MID_X - 4, z);
+      pts.push(MID_X, h * HSCALE + 4, z);
+    }
+    const geo = this.boundary.geometry;
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  }
+
+  private updateSkirt(): void {
+    if (this.skirt) {
+      this.scene.remove(this.skirt);
+      this.skirt.geometry.dispose();
+      this.skirt = null;
+    }
+    const verts: number[] = [];
+    const edgeHeight = (i: number, j: number): number => {
+      return this.vertexHeights[j * VW + i] * HSCALE;
+    };
+    const pushQuad = (
+      ax: number,
+      az: number,
+      bx: number,
+      bz: number,
+      ay: number,
+      by: number
+    ): void => {
+      verts.push(ax, ay, az, bx, by, bz, ax, SKIRT_BOTTOM, az);
+      verts.push(bx, by, bz, bx, SKIRT_BOTTOM, bz, ax, SKIRT_BOTTOM, az);
+    };
+
+    for (let i = 0; i < GRID_W; i++) {
+      pushQuad(
+        i * CELL,
+        0,
+        (i + 1) * CELL,
+        0,
+        edgeHeight(i, 0),
+        edgeHeight(i + 1, 0)
+      );
+      pushQuad(
+        i * CELL,
+        WORLD_H,
+        (i + 1) * CELL,
+        WORLD_H,
+        edgeHeight(i, GRID_H),
+        edgeHeight(i + 1, GRID_H)
+      );
+    }
+    for (let j = 0; j < GRID_H; j++) {
+      pushQuad(
+        0,
+        j * CELL,
+        0,
+        (j + 1) * CELL,
+        edgeHeight(0, j),
+        edgeHeight(0, j + 1)
+      );
+      pushQuad(
+        WORLD_W,
+        j * CELL,
+        WORLD_W,
+        (j + 1) * CELL,
+        edgeHeight(GRID_W, j),
+        edgeHeight(GRID_W, j + 1)
+      );
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, this.skirtMat);
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    this.skirt = mesh;
+    this.scene.add(mesh);
+  }
+
+  private paintMinimap(t: Game['terrain']): void {
+    const data = this.miniImage.data;
+    for (let y = 0; y < GRID_H; y++) {
+      for (let x = 0; x < GRID_W; x++) {
+        const h = t.get(x, y);
+        const zero = t.zero[y * GRID_W + x] === 1;
+        let r: number;
+        let g: number;
+        let b: number;
+        if (h <= 0) {
+          const u = clamp((h + 2.2) / 2.2, 0, 1);
+          r = lerp(9, 36, u);
+          g = lerp(15, 48, u);
+          b = lerp(21, 48, u);
+        } else {
+          const u = clamp(h / 2.2, 0, 1);
+          r = lerp(36, 126, u);
+          g = lerp(48, 124, u);
+          b = lerp(48, 103, u);
+        }
+        if (zero) {
+          const zc = this.teamRgb[x < GRID_W / 2 ? 0 : 1];
+          r = lerp(r, zc[0], 0.6);
+          g = lerp(g, zc[1], 0.6);
+          b = lerp(b, zc[2], 0.6);
+        }
+        const i = (y * GRID_W + x) * 4;
+        data[i] = clamp(Math.round(r), 0, 255);
+        data[i + 1] = clamp(Math.round(g), 0, 255);
+        data[i + 2] = clamp(Math.round(b), 0, 255);
+        data[i + 3] = 255;
+      }
+    }
+    this.miniCtx.putImageData(this.miniImage, 0, 0);
   }
 
   /* --------------------------------- draw -------------------------------- */
 
   draw(): void {
-    const { ctx, game } = this;
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.fillStyle = '#050a0b';
-    ctx.fillRect(0, 0, this.w, this.h);
-
-    this.clampCamera();
     this.ensureTerrain();
-    this.redrawTerrain();
+    if (this.game.terrain.takeDirty()) this.updateTerrainMesh();
 
-    const cam = game.camera;
-    const shakeX = game.shake > 0 ? (Math.random() - 0.5) * game.shake : 0;
-    const shakeY = game.shake > 0 ? (Math.random() - 0.5) * game.shake : 0;
-
-    ctx.save();
-    ctx.translate(this.w / 2 - (cam.x + shakeX) * cam.zoom, this.h / 2 - (cam.y + shakeY) * cam.zoom);
-    ctx.scale(cam.zoom, cam.zoom);
-
-    ctx.imageSmoothingEnabled = cam.zoom < 1.3;
-    ctx.drawImage(this.terrainCanvas, 0, 0);
-
-    this.drawBoundary();
-    this.drawMarkers();
-    this.drawBuildings();
-    this.drawWorkTargets();
-    this.drawUnits();
-    this.drawProjectiles();
-    this.drawParticles();
-    this.drawPlacement();
-
-    ctx.restore();
-
-    this.drawScreenOverlays();
-  }
-
-  private redrawTerrain(): void {
-    const dirty = this.game.terrain.takeDirty();
-    if (!dirty) return;
-    this.paintTerrain(dirty);
-  }
-
-  private paintTerrain(rect: Rect): void {
-    const t = this.game.terrain;
-    const c = this.tctx;
-    const x0 = Math.max(0, rect.x0);
-    const y0 = Math.max(0, rect.y0);
-    const x1 = Math.min(GRID_W, rect.x1);
-    const y1 = Math.min(GRID_H, rect.y1);
-
-    for (let y = y0; y < y1; y++) {
-      for (let x = x0; x < x1; x++) {
-        const h = t.get(x, y);
-        const g = t.gradientAt(x, y);
-        const nx = -g.gx * 2.1;
-        const ny = -g.gy * 2.1;
-        const inv = 1 / Math.hypot(nx, ny, 1);
-        const dot = (nx * LIGHT_X + ny * LIGHT_Y + LIGHT_Z) * inv;
-        const shade = clamp(0.64 + 0.7 * dot, 0.34, 1.6);
-
-        let r: number;
-        let gg: number;
-        let b: number;
-        if (h <= 0) {
-          const u = clamp((h + 2.2) / 2.2, 0, 1);
-          r = lerp(8, 38, u);
-          gg = lerp(14, 53, u);
-          b = lerp(19, 48, u);
-        } else {
-          const u = clamp(h / 2.2, 0, 1);
-          r = lerp(38, 134, u);
-          gg = lerp(53, 134, u);
-          b = lerp(48, 110, u);
-        }
-
-        const tint = x < GRID_W / 2 ? [0.94, 1.045, 1.01] : [1.08, 0.95, 0.91];
-        r = clamp(r * shade * tint[0], 0, 255);
-        gg = clamp(gg * shade * tint[1], 0, 255);
-        b = clamp(b * shade * tint[2], 0, 255);
-
-        if (t.zero[y * GRID_W + x]) {
-          const team = x < GRID_W / 2 ? 0 : 1;
-          // поле зерослоя подсвечивается цветом фракции
-          if (team === 0) {
-            r = lerp(r, 50, 0.26);
-            gg = lerp(gg, 188, 0.24);
-            b = lerp(b, 158, 0.23);
-          } else {
-            r = lerp(r, 235, 0.24);
-            gg = lerp(gg, 112, 0.22);
-            b = lerp(b, 76, 0.2);
-          }
-        }
-
-        c.fillStyle = `rgb(${r | 0},${gg | 0},${b | 0})`;
-        c.fillRect(x * CELL, y * CELL, CELL, CELL);
-
-        if (t.zero[y * GRID_W + x]) {
-          const team = x < GRID_W / 2 ? 0 : 1;
-          c.fillStyle = `rgba(${TEAMS[team].rgb},0.18)`;
-          c.fillRect(x * CELL + 2, y * CELL + 2, CELL - 4, CELL - 4);
-          c.fillStyle = `rgba(${TEAMS[team].rgb},0.85)`;
-          c.fillRect(x * CELL + CELL / 2 - 1, y * CELL + CELL / 2 - 1, 2, 2);
-        }
-      }
-    }
-
-    // контурные линии рельефа
-    c.lineWidth = 1;
-    c.strokeStyle = 'rgba(0,0,0,0.26)';
-    c.beginPath();
-    for (let y = y0; y < y1; y++) {
-      for (let x = x0; x < x1; x++) {
-        const h = t.get(x, y);
-        const lvl = Math.round(h / 0.55);
-        if (x + 1 < GRID_W) {
-          const hr = t.get(x + 1, y);
-          if (Math.round(hr / 0.55) !== lvl) {
-            c.moveTo((x + 1) * CELL + 0.5, y * CELL);
-            c.lineTo((x + 1) * CELL + 0.5, (y + 1) * CELL);
-          }
-        }
-        if (y + 1 < GRID_H) {
-          const hd = t.get(x, y + 1);
-          if (Math.round(hd / 0.55) !== lvl) {
-            c.moveTo(x * CELL, (y + 1) * CELL + 0.5);
-            c.lineTo((x + 1) * CELL, (y + 1) * CELL + 0.5);
-          }
-        }
-      }
-    }
-    c.stroke();
-
-    // лёгкая сетка на сильном приближении не нужна — держим вид чистым
-  }
-
-  private drawBoundary(): void {
-    const { ctx } = this;
-    ctx.save();
-    ctx.strokeStyle = 'rgba(160,235,218,0.16)';
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([12, 14]);
-    ctx.beginPath();
-    ctx.moveTo(MID_X, 0);
-    ctx.lineTo(MID_X, WORLD_H);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.strokeStyle = 'rgba(62,240,197,0.35)';
-    for (let y = 40; y < WORLD_H; y += 120) {
-      ctx.beginPath();
-      ctx.moveTo(MID_X - 3, y);
-      ctx.lineTo(MID_X + 3, y);
-      ctx.stroke();
-    }
-    ctx.restore();
+    this.syncBuildings();
+    this.syncUnits();
+    this.syncProjectiles();
+    this.syncParticles();
+    this.syncMarkers();
+    this.updateBrush();
+    this.updateGhost();
+    this.updateCamera();
+    this.three.render(this.scene, this.camera);
+    this.drawOverlay();
   }
 
   /* ------------------------------- buildings ----------------------------- */
 
-  private drawBuildings(): void {
+  private syncBuildings(): void {
+    const seen = new Set<number>();
     for (const b of this.game.buildings) {
       if (b.dead) continue;
-      this.drawBuilding(b);
+      seen.add(b.id);
+      let vis = this.buildingVisuals.get(b.id);
+      if (!vis) {
+        vis = this.createBuildingVisual(b);
+        this.buildingVisuals.set(b.id, vis);
+        this.scene.add(vis.group);
+      }
+      this.updateBuildingVisual(vis, b);
+    }
+    for (const [id, vis] of this.buildingVisuals) {
+      if (!seen.has(id)) {
+        this.removeObject(vis.group);
+        this.buildingVisuals.delete(id);
+      }
     }
   }
 
-  private drawBuilding(b: Building): void {
-    const { ctx, game } = this;
-    const team = TEAMS[b.owner];
-    const isSelected = game.selectedBuildingId === b.id;
+  private createBuildingVisual(b: Building): BuildingVisual {
+    const group = new THREE.Group();
+    const body = new THREE.Group();
+    group.add(body);
+    const teamMat = this.teamMats[b.owner];
+    const teamDarkMat = this.teamDarkMats[b.owner];
+    const ringMat = this.teamRingMats[b.owner];
+    const glowMat = this.glowMats[b.owner];
     const hs = b.size / 2;
 
-    ctx.save();
-    ctx.translate(b.x, b.y);
+    const padMat = new THREE.MeshStandardMaterial({
+      color: 0x182a2c,
+      roughness: 0.9,
+      metalness: 0.2
+    });
+    const foundation = new THREE.Mesh(
+      b.kind === 'base'
+        ? new THREE.CylinderGeometry(hs + 5, hs + 6, 5, 8)
+        : new THREE.BoxGeometry(b.size + 8, 5, b.size + 8),
+      padMat
+    );
+    foundation.position.y = 2.5;
+    foundation.receiveShadow = true;
+    foundation.castShadow = true;
+    group.add(foundation);
 
-    // тень
-    ctx.fillStyle = 'rgba(0,0,0,0.35)';
-    ctx.beginPath();
-    ctx.ellipse(3, 9, hs * 0.95, hs * 0.55, 0, 0, Math.PI * 2);
-    ctx.fill();
+    const padRing = new THREE.Mesh(
+      new THREE.TorusGeometry(hs + 4.2, 0.8, 5, 48),
+      ringMat
+    );
+    padRing.rotation.x = -Math.PI / 2;
+    padRing.position.y = 5.5;
+    group.add(padRing);
 
-    // фундамент / подготовленная площадка
-    ctx.globalAlpha = b.progress < 1 ? 0.45 : 0.8;
-    this.roundRect(-hs - 3, -hs - 3, b.size + 6, b.size + 6, 5);
-    ctx.fillStyle = 'rgba(4,10,11,0.62)';
-    ctx.fill();
-    ctx.strokeStyle = `rgba(${team.rgb},0.22)`;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.globalAlpha = 1;
+    if (b.kind === 'factory') {
+      const edges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(b.size + 10, 1.2, b.size + 10)),
+        new THREE.LineBasicMaterial({
+          color: new THREE.Color(TEAMS[b.owner].color),
+          transparent: true,
+          opacity: 0.4
+        })
+      );
+      edges.position.y = 5.4;
+      group.add(edges);
 
-    if (isSelected) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([6, 6]);
-      ctx.lineDashOffset = -game.time * 12;
-      ctx.strokeRect(-hs - 7, -hs - 7, b.size + 14, b.size + 14);
-      ctx.setLineDash([]);
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const post = new THREE.Mesh(
+            new THREE.CylinderGeometry(1.5, 2.1, 7, 5),
+            teamMat
+          );
+          post.position.set(sx * (hs + 1.5), 5, sz * (hs + 1.5));
+          post.castShadow = true;
+          group.add(post);
+        }
+      }
     }
 
-    if (b.progress < 1) {
-      ctx.strokeStyle = `rgba(${team.rgb},0.55)`;
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([5, 5]);
-      ctx.strokeRect(-hs, -hs, b.size, b.size);
-      ctx.setLineDash([]);
-      ctx.fillStyle = `rgba(${team.rgb},0.05)`;
-      ctx.fillRect(-hs, -hs, b.size, b.size);
-      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-      ctx.beginPath();
-      ctx.moveTo(-hs, -hs);
-      ctx.lineTo(hs, hs);
-      ctx.moveTo(hs, -hs);
-      ctx.lineTo(-hs, hs);
-      ctx.stroke();
+    if (b.kind === 'base') {
+      const lower = new THREE.Mesh(new THREE.CylinderGeometry(hs * 0.86, hs * 0.94, 9, 6), this.hullMat);
+      lower.position.y = 7;
+      lower.castShadow = true;
+      lower.receiveShadow = true;
+      body.add(lower);
 
-      const frac = b.progress;
-      ctx.fillStyle = 'rgba(0,0,0,0.55)';
-      ctx.fillRect(-hs, hs * 0.55, b.size, 4);
-      ctx.fillStyle = team.color;
-      ctx.fillRect(-hs, hs * 0.55, b.size * frac, 4);
-    } else if (b.kind === 'base') {
-      this.drawBaseBody(b, team);
+      const upper = new THREE.Mesh(new THREE.CylinderGeometry(hs * 0.64, hs * 0.74, 12, 6), teamDarkMat);
+      upper.position.y = 16;
+      upper.castShadow = true;
+      upper.receiveShadow = true;
+      body.add(upper);
+
+      const core = new THREE.Mesh(new THREE.CylinderGeometry(hs * 0.22, hs * 0.28, 5, 6), teamMat);
+      core.position.y = 23;
+      body.add(core);
+
+      for (let i = 0; i < 3; i++) {
+        const a = (Math.PI * 2 * i) / 3 - Math.PI / 2;
+        const px = Math.cos(a) * hs * 0.7;
+        const pz = Math.sin(a) * hs * 0.7;
+        const tower = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 4.2, 26, 6), this.hullMat);
+        tower.position.set(px, 17, pz);
+        tower.castShadow = true;
+        body.add(tower);
+        const cap = new THREE.Mesh(new THREE.SphereGeometry(3.2, 8, 8), teamMat);
+        cap.position.set(px, 31, pz);
+        body.add(cap);
+      }
+
+      const halo = new THREE.Mesh(new THREE.TorusGeometry(hs + 2.5, 1, 6, 48), ringMat);
+      halo.rotation.x = -Math.PI / 2;
+      halo.position.y = 6.3;
+      body.add(halo);
+
+      const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 18, 5), glowMat);
+      antenna.position.y = 36;
+      body.add(antenna);
+
     } else {
-      this.drawFactoryBody(b, team);
+      const main = new THREE.Mesh(new THREE.BoxGeometry(b.size * 0.88, 15, b.size * 0.82), this.hullMat);
+      main.position.y = 10;
+      main.castShadow = true;
+      main.receiveShadow = true;
+      body.add(main);
+
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(b.size * 0.64, 6, b.size * 0.6), teamDarkMat);
+      roof.position.y = 20;
+      roof.castShadow = true;
+      body.add(roof);
+
+      const chimney = new THREE.Mesh(new THREE.CylinderGeometry(4.5, 5.2, 18, 8), this.hullMat);
+      chimney.position.set(-hs * 0.42, 26, -hs * 0.34);
+      chimney.castShadow = true;
+      body.add(chimney);
+
+      const chimneyTop = new THREE.Mesh(new THREE.CylinderGeometry(4.8, 4.8, 2, 8), teamMat);
+      chimneyTop.position.set(-hs * 0.42, 35.5, -hs * 0.34);
+      body.add(chimneyTop);
+
+      const door = new THREE.Mesh(
+        new THREE.BoxGeometry(b.size * 0.32, 8, 1.2),
+        ringMat
+      );
+      door.position.set(0, 7, hs * 0.82);
+      body.add(door);
+
+      for (let i = 0; i < 3; i++) {
+        const vent = new THREE.Mesh(
+          new THREE.BoxGeometry(b.size * 0.24, 1.6, 1),
+          ringMat
+        );
+        vent.position.set(-hs * 0.25, 12 + i * 4, hs * 0.83);
+        body.add(vent);
+      }
+
+      const halo = new THREE.Mesh(new THREE.TorusGeometry(hs + 2.5, 0.9, 6, 40), ringMat);
+      halo.rotation.x = -Math.PI / 2;
+      halo.position.y = 6.3;
+      body.add(halo);
+
     }
 
-    if (b.hitFlash > 0) {
-      ctx.fillStyle = `rgba(255,255,255,${Math.min(0.5, b.hitFlash * 3)})`;
-      ctx.fillRect(-hs, -hs, b.size, b.size);
-    }
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(hs + 7, hs + 8.5, 48),
+      this.selectMat
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.6;
+    ring.visible = false;
+    group.add(ring);
 
-    // HP
-    const damaged = b.hp < b.maxHp - 0.5;
-    if (damaged || isSelected) {
-      const frac = clamp(b.hp / b.maxHp, 0, 1);
-      const bw = b.size * 0.9;
-      const by = -hs - (b.progress < 1 ? 18 : 13);
-      ctx.fillStyle = 'rgba(0,0,0,0.6)';
-      ctx.fillRect(-bw / 2, by, bw, 4);
-      ctx.fillStyle = frac > 0.5 ? team.color : '#ff8a58';
-      ctx.fillRect(-bw / 2, by, bw * frac, 4);
-    }
-
-    // очередь производства
-    if (b.kind === 'factory' && b.queue.length > 0 && b.progress >= 1) {
-      const q = b.queue[0];
-      const frac = clamp(q.progress / q.time, 0, 1);
-      ctx.fillStyle = 'rgba(0,0,0,0.5)';
-      ctx.fillRect(-hs, hs + 7, b.size, 3);
-      ctx.fillStyle = 'rgba(255,255,255,0.75)';
-      ctx.fillRect(-hs, hs + 7, b.size * frac, 3);
-    }
-
-    // линия сбора
-    if (isSelected && b.kind === 'factory' && b.rally) {
-      ctx.strokeStyle = `rgba(${team.rgb},0.45)`;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([5, 7]);
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(b.rally.x - b.x, b.rally.y - b.y);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      ctx.arc(b.rally.x - b.x, b.rally.y - b.y, 5, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
-    ctx.restore();
+    return { group, body, ring };
   }
 
-  private drawBaseBody(b: Building, team: (typeof TEAMS)[number]): void {
-    const { ctx, game } = this;
-    const R = b.size * 0.46;
-
-    ctx.beginPath();
-    for (let i = 0; i < 6; i++) {
-      const a = (Math.PI / 3) * i + Math.PI / 6;
-      const x = Math.cos(a) * R;
-      const y = Math.sin(a) * R;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+  private updateBuildingVisual(vis: BuildingVisual, b: Building): void {
+    const h = this.game.terrain.heightAt(b.x, b.y) * HSCALE;
+    vis.group.position.set(b.x, h + 0.2, b.y);
+    const progress = b.progress >= 1 ? 1 : Math.max(0.12, b.progress);
+    vis.body.scale.y = progress;
+    vis.ring.visible = this.game.selectedBuildingId === b.id;
+    if (vis.ring.visible) {
+      const pulse = 1 + Math.sin(this.game.time * 2.5) * 0.03;
+      vis.ring.scale.set(pulse, pulse, pulse);
     }
-    ctx.closePath();
-    ctx.fillStyle = '#0b1718';
-    ctx.fill();
-    ctx.strokeStyle = `rgba(${team.rgb},0.85)`;
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-
-    ctx.beginPath();
-    for (let i = 0; i < 6; i++) {
-      const a = (Math.PI / 3) * i;
-      const x = Math.cos(a) * R * 0.66;
-      const y = Math.sin(a) * R * 0.66;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.closePath();
-    ctx.fillStyle = `rgba(${team.rgb},0.08)`;
-    ctx.fill();
-    ctx.strokeStyle = `rgba(${team.rgb},0.35)`;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    for (let i = 0; i < 3; i++) {
-      const a = (Math.PI * 2 * i) / 3 - Math.PI / 2;
-      const x = Math.cos(a) * R * 0.74;
-      const y = Math.sin(a) * R * 0.74;
-      ctx.beginPath();
-      ctx.arc(x, y, 4, 0, Math.PI * 2);
-      ctx.fillStyle = team.color;
-      ctx.shadowColor = team.color;
-      ctx.shadowBlur = 8;
-      ctx.fill();
-      ctx.shadowBlur = 0;
-    }
-
-    const pulse = 0.5 + 0.5 * Math.sin(game.time * 2.4);
-    ctx.beginPath();
-    ctx.arc(0, 0, R * 0.26, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(${team.rgb},${0.25 + pulse * 0.25})`;
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(0, 0, R * 0.14, 0, Math.PI * 2);
-    ctx.fillStyle = team.color;
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.moveTo(0, -R * 0.26);
-    ctx.lineTo(0, -R * 0.95);
-    ctx.strokeStyle = `rgba(${team.rgb},0.5)`;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(0, -R * 0.95, 2, 0, Math.PI * 2);
-    ctx.fillStyle = team.color;
-    ctx.fill();
-  }
-
-  private drawFactoryBody(b: Building, team: (typeof TEAMS)[number]): void {
-    const { ctx, game } = this;
-    const s = b.size;
-    const pad = 4;
-    const w = s - pad * 2;
-    const h = s - pad * 2;
-
-    this.roundRect(-w / 2, -h / 2, w, h, 6);
-    ctx.fillStyle = '#0d191a';
-    ctx.fill();
-    ctx.strokeStyle = `rgba(${team.rgb},0.8)`;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    this.roundRect(-w / 2 + 5, -h / 2 + 5, w - 10, h - 10, 3);
-    ctx.strokeStyle = `rgba(${team.rgb},0.18)`;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // вентиляционные щели
-    ctx.fillStyle = `rgba(${team.rgb},0.5)`;
-    for (let i = 0; i < 3; i++) {
-      ctx.fillRect(-w / 2 + 10, -h / 2 + 12 + i * 7, w * 0.36, 2.5);
-    }
-
-    // труба
-    ctx.beginPath();
-    ctx.arc(w / 2 - 14, -h / 2 + 14, 7, 0, Math.PI * 2);
-    ctx.fillStyle = '#0a1415';
-    ctx.fill();
-    ctx.strokeStyle = `rgba(${team.rgb},0.7)`;
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(w / 2 - 14, -h / 2 + 14, 3, 0, Math.PI * 2);
-    ctx.fillStyle = team.color;
-    ctx.fill();
-
-    // производственный портал
-    ctx.fillStyle = `rgba(${team.rgb},0.16)`;
-    ctx.fillRect(-w / 2 + 9, h / 2 - 17, w * 0.34, 10);
-    ctx.strokeStyle = `rgba(${team.rgb},0.75)`;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(-w / 2 + 9, h / 2 - 17, w * 0.34, 10);
-
-    const pulse = 0.5 + 0.5 * Math.sin(game.time * 3.1 + b.id);
-    ctx.beginPath();
-    ctx.arc(w / 2 - 14, h / 2 - 14, 3 + pulse * 1.5, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(${team.rgb},${0.35 + pulse * 0.5})`;
-    ctx.fill();
   }
 
   /* --------------------------------- units ------------------------------- */
 
-  private drawUnits(): void {
+  private syncUnits(): void {
+    const seen = new Set<number>();
     for (const u of this.game.units) {
       if (u.dead) continue;
-      this.drawUnit(u);
+      seen.add(u.id);
+      let vis = this.unitVisuals.get(u.id);
+      if (!vis) {
+        vis = this.createUnitVisual(u);
+        this.unitVisuals.set(u.id, vis);
+        this.scene.add(vis.group);
+      }
+      this.updateUnitVisual(vis, u);
+    }
+    for (const [id, vis] of this.unitVisuals) {
+      if (!seen.has(id)) {
+        this.removeObject(vis.group);
+        this.unitVisuals.delete(id);
+      }
     }
   }
 
-  private drawUnit(u: Unit): void {
-    const { ctx, game } = this;
-    const team = TEAMS[u.owner];
-    const def = UNITS[u.kind];
-    const selected = game.selectedUnits.includes(u.id);
-    const bob = Math.sin(game.time * 3 + u.bob) * 0.6;
+  private createUnitVisual(u: Unit): UnitVisual {
+    const group = new THREE.Group();
+    const teamMat = this.teamMats[u.owner];
+    const teamDarkMat = this.teamDarkMats[u.owner];
+    const ringMat = this.teamRingMats[u.owner];
+    const typeMat = this.typeMats.get(u.kind) ?? this.hullMat;
+    const r = u.radius;
 
-    ctx.save();
-    ctx.translate(u.x, u.y + bob);
+    const base = new THREE.Mesh(
+      new THREE.CylinderGeometry(r + 1.2, r + 1.8, 2.2, 8),
+      teamDarkMat
+    );
+    base.position.y = 1.1;
+    base.castShadow = true;
+    base.receiveShadow = true;
+    group.add(base);
 
-    ctx.fillStyle = 'rgba(0,0,0,0.32)';
-    ctx.beginPath();
-    ctx.ellipse(1.5, 4.5, u.radius * 0.85, u.radius * 0.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    if (selected) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 3]);
-      ctx.lineDashOffset = -game.time * 10;
-      ctx.beginPath();
-      ctx.arc(0, 0, u.radius + 4.2, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    if (u.working) {
-      const p = 0.5 + 0.5 * Math.sin(u.workPulse);
-      ctx.strokeStyle = `rgba(${team.rgb},${0.5 - p * 0.3})`;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(0, 0, u.radius + 3 + p * 4, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
-    ctx.beginPath();
-    ctx.arc(0, 0, u.radius + 1, 0, Math.PI * 2);
-    ctx.fillStyle = team.dark;
-    ctx.fill();
-    ctx.strokeStyle = team.color;
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(0, 0, u.radius - 1.5, 0, Math.PI * 2);
-    ctx.fillStyle = '#0c1718';
-    ctx.fill();
-
-    this.drawUnitGlyph(u, def);
-
-    if (u.cooldown > (def.fireCd || 1) - 0.12 && def.fireCd > 0) {
-      ctx.strokeStyle = 'rgba(255,220,160,0.8)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(0, 0, u.radius + 2.5, -0.5, 0.5);
-      ctx.stroke();
-    }
-
-    if (u.hitFlash > 0) {
-      ctx.fillStyle = `rgba(255,255,255,${Math.min(0.7, u.hitFlash * 4)})`;
-      ctx.beginPath();
-      ctx.arc(0, 0, u.radius + 1, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    if (u.hp < u.maxHp - 0.5 || selected) {
-      const frac = clamp(u.hp / u.maxHp, 0, 1);
-      const bw = 17;
-      const by = -u.radius - 8;
-      ctx.fillStyle = 'rgba(0,0,0,0.65)';
-      ctx.fillRect(-bw / 2, by, bw, 2.6);
-      ctx.fillStyle = frac > 0.45 ? team.color : '#ff7752';
-      ctx.fillRect(-bw / 2, by, bw * frac, 2.6);
-    }
-
-    ctx.restore();
-  }
-
-  private drawUnitGlyph(u: Unit, def: (typeof UNITS)[Unit['kind']]): void {
-    const { ctx } = this;
-    ctx.save();
-    ctx.strokeStyle = def.color;
-    ctx.fillStyle = def.color;
-    ctx.lineWidth = 1.6;
-    ctx.lineCap = 'round';
+    const baseRing = new THREE.Mesh(
+      new THREE.TorusGeometry(r + 1.3, 0.5, 5, 24),
+      ringMat
+    );
+    baseRing.rotation.x = -Math.PI / 2;
+    baseRing.position.y = 2.4;
+    group.add(baseRing);
 
     if (u.kind === 'rocket') {
-      ctx.rotate(u.facing + Math.PI / 2);
-      ctx.beginPath();
-      ctx.moveTo(0, -4.5);
-      ctx.lineTo(3, 2.5);
-      ctx.lineTo(0, 1);
-      ctx.lineTo(-3, 2.5);
-      ctx.closePath();
-      ctx.fill();
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.8, 6.5, 6), typeMat);
+      body.position.y = 5.2;
+      body.castShadow = true;
+      group.add(body);
+      const barrel = new THREE.Mesh(new THREE.BoxGeometry(10, 2.6, 2.6), typeMat);
+      barrel.position.set(2.8, 6.8, 0);
+      barrel.castShadow = true;
+      group.add(barrel);
     } else if (u.kind === 'digger') {
-      ctx.beginPath();
-      ctx.moveTo(-3.5, -2);
-      ctx.lineTo(0, 2.5);
-      ctx.lineTo(3.5, -2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(0, -3.5);
-      ctx.lineTo(0, 2);
-      ctx.stroke();
+      const body = new THREE.Mesh(new THREE.BoxGeometry(8, 6, 8), typeMat);
+      body.position.y = 5;
+      body.castShadow = true;
+      group.add(body);
+      const drill = new THREE.Mesh(new THREE.ConeGeometry(3, 7, 6), typeMat);
+      drill.rotation.z = -Math.PI / 2;
+      drill.position.set(6.5, 5, 0);
+      drill.castShadow = true;
+      group.add(drill);
     } else if (u.kind === 'hill') {
-      ctx.beginPath();
-      ctx.moveTo(-3.5, 2.5);
-      ctx.lineTo(0, -2.5);
-      ctx.lineTo(3.5, 2.5);
-      ctx.closePath();
-      ctx.stroke();
-      ctx.globalAlpha = 0.35;
-      ctx.fill();
-      ctx.globalAlpha = 1;
+      const mound = new THREE.Mesh(new THREE.ConeGeometry(7, 8, 7), typeMat);
+      mound.position.y = 5.5;
+      mound.castShadow = true;
+      group.add(mound);
+      const scoop = new THREE.Mesh(new THREE.BoxGeometry(7, 2.4, 6), typeMat);
+      scoop.position.set(3.5, 5, 3.5);
+      group.add(scoop);
     } else {
-      ctx.beginPath();
-      ctx.moveTo(-4, -1.5);
-      ctx.lineTo(4, -1.5);
-      ctx.moveTo(-2.5, 1.8);
-      ctx.lineTo(2.5, 1.8);
-      ctx.stroke();
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(10, 3.4, 8), typeMat);
+      pad.position.y = 4.2;
+      pad.castShadow = true;
+      group.add(pad);
+      const roller = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, 11, 8), typeMat);
+      roller.rotation.z = Math.PI / 2;
+      roller.position.set(0, 3.2, 0);
+      roller.castShadow = true;
+      group.add(roller);
     }
-    ctx.restore();
+
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(1.1, 6, 6), teamMat);
+    lamp.position.y = 9.4;
+    group.add(lamp);
+    group.scale.setScalar(1.6);
+
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(r + 3.5, 0.7, 6, 32), this.selectMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.4;
+    ring.visible = false;
+    group.add(ring);
+
+    const workMat =
+      this.workMats.get(u.kind) ??
+      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 });
+    const workRing = new THREE.Mesh(
+      new THREE.TorusGeometry(r + 2.5, 0.65, 6, 32),
+      workMat
+    );
+    workRing.rotation.x = -Math.PI / 2;
+    workRing.position.y = 0.5;
+    workRing.visible = false;
+    group.add(workRing);
+
+    return { group, ring, workRing };
   }
 
-  /* ----------------------------- orders / fx ----------------------------- */
-
-  private drawWorkTargets(): void {
-    const { ctx, game } = this;
-    const selected = game.getSelectedUnits();
-    if (selected.length === 0 || selected.length > 16) return;
-
-    ctx.save();
-    for (const u of selected) {
-      if (!u.order) continue;
-      const team = TEAMS[u.owner];
-      if (u.order.type === 'work') {
-        const work = UNITS[u.kind].work;
-        if (!work) continue;
-        ctx.strokeStyle = `rgba(${team.rgb},0.22)`;
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 6]);
-        ctx.beginPath();
-        ctx.arc(u.order.x, u.order.y, work.radius, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.strokeStyle = `rgba(${team.rgb},0.3)`;
-        ctx.beginPath();
-        ctx.moveTo(u.x, u.y);
-        ctx.lineTo(u.order.x, u.order.y);
-        ctx.stroke();
-      } else if (u.order.type === 'move') {
-        ctx.strokeStyle = `rgba(${team.rgb},0.2)`;
-        ctx.setLineDash([3, 7]);
-        ctx.beginPath();
-        ctx.moveTo(u.x, u.y);
-        ctx.lineTo(u.order.x, u.order.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      } else if (u.order.type === 'attack') {
-        const t = game.entityById(u.order.targetId);
-        if (!t) continue;
-        ctx.strokeStyle = `rgba(255,120,80,0.25)`;
-        ctx.setLineDash([3, 5]);
-        ctx.beginPath();
-        ctx.moveTo(u.x, u.y);
-        ctx.lineTo(t.x, t.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
+  private updateUnitVisual(vis: UnitVisual, u: Unit): void {
+    const h = this.game.terrain.heightAt(u.x, u.y) * HSCALE;
+    const bob = Math.sin(this.game.time * 3 + u.bob) * 0.6;
+    vis.group.position.set(u.x, h + bob + 0.2, u.y);
+    vis.group.rotation.y = -u.facing;
+    const selected = this.game.selectedUnits.includes(u.id);
+    vis.ring.visible = selected;
+    if (selected) {
+      const pulse = 1 + Math.sin(this.game.time * 3.5) * 0.06;
+      vis.ring.scale.set(pulse, 1, pulse);
     }
-    ctx.restore();
-  }
-
-  private drawMarkers(): void {
-    const { ctx } = this;
-    for (const m of this.game.markers) {
-      const t = 1 - m.life / m.maxLife;
-      const r = 6 + t * 16;
-      ctx.strokeStyle = m.color;
-      ctx.globalAlpha = 1 - t;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(m.x, m.y, r, 0, Math.PI * 2);
-      ctx.stroke();
-      if (m.kind === 'attack') {
-        ctx.beginPath();
-        ctx.moveTo(m.x - 5, m.y - 5);
-        ctx.lineTo(m.x + 5, m.y + 5);
-        ctx.moveTo(m.x + 5, m.y - 5);
-        ctx.lineTo(m.x - 5, m.y + 5);
-        ctx.stroke();
-      } else if (m.kind === 'work') {
-        ctx.beginPath();
-        ctx.arc(m.x, m.y, 2.5, 0, Math.PI * 2);
-        ctx.fillStyle = m.color;
-        ctx.fill();
-      }
-      ctx.globalAlpha = 1;
+    vis.workRing.visible = u.working;
+    if (u.working) {
+      const pulse = 1 + Math.sin(u.workPulse) * 0.15;
+      vis.workRing.scale.set(pulse, 1, pulse);
     }
   }
 
-  private drawProjectiles(): void {
-    const { ctx } = this;
+  /* ----------------------------- projectiles ----------------------------- */
+
+  private syncProjectiles(): void {
+    const seen = new Set<number>();
     for (const p of this.game.projectiles) {
       if (p.dead) continue;
-      ctx.strokeStyle = 'rgba(255,200,130,0.55)';
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      ctx.moveTo(p.px, p.py);
-      ctx.lineTo(p.x, p.y);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 2.8, 0, Math.PI * 2);
-      ctx.fillStyle = '#ffe3ad';
-      ctx.shadowColor = '#ffae5a';
-      ctx.shadowBlur = 9;
-      ctx.fill();
-      ctx.shadowBlur = 0;
+      seen.add(p.id);
+      let group = this.projectileVisuals.get(p.id);
+      if (!group) {
+        group = new THREE.Group();
+        const core = new THREE.Mesh(this.projectileCoreGeo, this.projectileCoreMat);
+        group.add(core);
+        const sprite = new THREE.Sprite(this.projectileSpriteMat);
+        sprite.scale.set(17, 17, 1);
+        group.add(sprite);
+        this.projectileVisuals.set(p.id, group);
+        this.scene.add(group);
+      }
+      const h = this.game.terrain.heightAt(p.x, p.y) * HSCALE;
+      group.position.set(p.x, h + 7, p.y);
+    }
+    for (const [id, group] of this.projectileVisuals) {
+      if (!seen.has(id)) {
+        this.removeObject(group);
+        this.projectileVisuals.delete(id);
+      }
     }
   }
 
-  private drawParticles(): void {
-    const { ctx } = this;
-    for (const p of this.game.particles) {
-      const a = clamp(p.life / p.maxLife, 0, 1);
-      ctx.globalAlpha = a;
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.size * (0.5 + a * 0.7), 0, Math.PI * 2);
-      ctx.fill();
+  /* ------------------------------ particles ------------------------------ */
+
+  private syncParticles(): void {
+    const particles = this.game.particles;
+    const count = Math.min(particles.length, this.particleCapacity);
+    for (let i = 0; i < count; i++) {
+      const p = particles[i];
+      const h = this.game.terrain.heightAt(p.x, p.y) * HSCALE;
+      const life = clamp(p.life / p.maxLife, 0, 1);
+      this.particlePos[i * 3] = p.x;
+      this.particlePos[i * 3 + 1] = h + 2 + (1 - life) * 14;
+      this.particlePos[i * 3 + 2] = p.y;
+
+      let c = this.colorCache.get(p.color);
+      if (!c) {
+        c = new THREE.Color(p.color);
+        this.colorCache.set(p.color, c);
+      }
+      this.particleCol[i * 3] = c.r * life;
+      this.particleCol[i * 3 + 1] = c.g * life;
+      this.particleCol[i * 3 + 2] = c.b * life;
     }
-    ctx.globalAlpha = 1;
+    this.particleGeo.setDrawRange(0, count);
+    this.particleGeo.attributes.position.needsUpdate = true;
+    this.particleGeo.attributes.color.needsUpdate = true;
   }
 
-  private drawPlacement(): void {
-    const { ctx, game } = this;
-    const pl = game.placement;
-    if (!pl) return;
-    const size = pl.kind === 'base' ? 72 : 60;
-    const hs = size / 2;
-    const ok = pl.valid;
-    ctx.save();
-    ctx.fillStyle = ok ? 'rgba(70,255,190,0.12)' : 'rgba(255,90,60,0.14)';
-    ctx.fillRect(pl.x - hs, pl.y - hs, size, size);
-    ctx.strokeStyle = ok ? 'rgba(90,255,205,0.85)' : 'rgba(255,110,80,0.9)';
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([7, 5]);
-    ctx.strokeRect(pl.x - hs, pl.y - hs, size, size);
-    ctx.setLineDash([]);
+  /* -------------------------------- markers ------------------------------ */
 
-    // сетка клеток
-    ctx.strokeStyle = ok ? 'rgba(90,255,205,0.14)' : 'rgba(255,110,80,0.16)';
-    ctx.lineWidth = 0.6;
-    ctx.beginPath();
-    for (let x = pl.x - hs; x <= pl.x + hs; x += CELL) {
-      ctx.moveTo(x, pl.y - hs);
-      ctx.lineTo(x, pl.y + hs);
+  private syncMarkers(): void {
+    const markers = this.game.markers;
+    const active = new Set(markers);
+    for (const m of markers) {
+      if (!this.markerVisuals.has(m)) {
+        const mat = this.markMatBase.clone();
+        mat.color.set(m.color);
+        const mesh = new THREE.Mesh(new THREE.RingGeometry(0.86, 1, 40), mat);
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.renderOrder = 5;
+        this.markerVisuals.set(m, mesh);
+        this.scene.add(mesh);
+      }
+      const mesh = this.markerVisuals.get(m)!;
+      const t = 1 - m.life / m.maxLife;
+      const h = this.game.terrain.heightAt(m.x, m.y) * HSCALE;
+      const radius = 6 + t * 18;
+      mesh.position.set(m.x, h + 1.3, m.y);
+      mesh.scale.set(radius, radius, radius);
+      (mesh.material as THREE.MeshBasicMaterial).opacity = 1 - t;
     }
-    for (let y = pl.y - hs; y <= pl.y + hs; y += CELL) {
-      ctx.moveTo(pl.x - hs, y);
-      ctx.lineTo(pl.x + hs, y);
+    for (const [m, mesh] of this.markerVisuals) {
+      if (!active.has(m)) {
+        this.removeObject(mesh);
+        (mesh.material as THREE.Material).dispose();
+        this.markerVisuals.delete(m);
+      }
     }
-    ctx.stroke();
-    ctx.restore();
   }
 
-  /* ------------------------------- overlays ------------------------------ */
+  /* ----------------------------- brush & ghost --------------------------- */
 
-  private drawScreenOverlays(): void {
-    const { ctx, game } = this;
+  private updateBrush(): void {
+    const game = this.game;
+    const tool = game.activeTool;
+    if (!tool || !game.mouse.over || game.placement) {
+      this.brushGroup.visible = false;
+      return;
+    }
+    const def = TOOLS[tool];
+    const ok = game.canUseToolAt(tool, game.mouse.wx, game.mouse.wy).ok;
+    const h = game.terrain.heightAt(game.mouse.wx, game.mouse.wy) * HSCALE;
+    this.brushGroup.visible = true;
+    this.brushGroup.position.set(game.mouse.wx, h + 1.5, game.mouse.wy);
+    this.brushGroup.scale.set(def.radius, 1, def.radius);
+    const color = ok ? def.color : '#ff5f45';
+    this.brushFillMat.color.set(color);
+    this.brushRingMat.color.set(color);
+    this.brushFillMat.opacity = ok ? 0.075 : 0.12;
+  }
 
-    // наведение на рельеф для юнитов-терраформеров
-    if (!game.placement && game.mouse.over) {
-      const selected = game.getSelectedUnits();
-      const worker = selected.find((u) => u.kind !== 'rocket');
-      if (worker) {
-        const def = UNITS[worker.kind];
-        const z = game.camera.zoom;
-        const p = this.worldToScreen(game.mouse.wx, game.mouse.wy);
-        if (def.work) {
-          ctx.strokeStyle = `rgba(255,255,255,0.28)`;
-          ctx.lineWidth = 1;
-          ctx.setLineDash([4, 5]);
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, def.work.radius * z, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-        const h = game.terrain.heightAt(game.mouse.wx, game.mouse.wy);
-        const zero = game.terrain.zeroWorldCell(game.mouse.wx, game.mouse.wy);
-        const label = zero ? 'ЗЕРОСЛОЙ' : `H ${h >= 0 ? '+' : ''}${h.toFixed(2)}`;
-        ctx.font = '10px Consolas, monospace';
-        const tw = ctx.measureText(label).width;
-        ctx.fillStyle = 'rgba(4,10,11,0.8)';
-        ctx.fillRect(p.x + 12, p.y - 22, tw + 10, 16);
-        ctx.fillStyle = zero ? '#3ef0c5' : '#9db7b1';
-        ctx.fillText(label, p.x + 17, p.y - 11);
-        ctx.strokeStyle = zero ? 'rgba(62,240,197,0.6)' : 'rgba(255,255,255,0.3)';
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
-        ctx.stroke();
+  private updateGhost(): void {
+    const pl = this.game.placement;
+    if (!pl) {
+      this.ghostGroup.visible = false;
+      return;
+    }
+    const size =
+      pl.kind === 'base' ? BUILDINGS.base.size : BUILDINGS.factory.size;
+    const h = this.game.terrain.heightAt(pl.x, pl.y) * HSCALE;
+    this.ghostGroup.visible = true;
+    this.ghostGroup.position.set(pl.x, h + 5, pl.y);
+    this.ghostFill.scale.set(size, 10, size);
+    this.ghostEdges.scale.set(size, 10, size);
+    this.ghostRing.scale.set(size * 0.6, size * 0.6, 1);
+    this.ghostRing.position.set(0, -4.7, 0);
+    const color = pl.valid ? '#3ef0c5' : '#ff5f45';
+    this.ghostFillMat.color.set(color);
+    this.ghostEdgeMat.color.set(color);
+    this.ghostRingMat.color.set(color);
+  }
+
+  /* -------------------------------- overlay ------------------------------ */
+
+  private drawOverlay(): void {
+    const ctx = this.overlayCtx;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, this.w, this.h);
+
+    const game = this.game;
+
+    for (const u of game.units) {
+      if (u.dead) continue;
+      const selected = game.selectedUnits.includes(u.id);
+      if (!selected && u.hp >= u.maxHp - 0.5) continue;
+      const h = game.terrain.heightAt(u.x, u.y) * HSCALE;
+      const p = this.projectPoint(u.x, u.y, h + 27);
+      if (p.x < -50 || p.y < -50 || p.x > this.w + 50 || p.y > this.h + 50) continue;
+      this.drawBar(
+        p.x,
+        p.y,
+        26,
+        u.hp / u.maxHp,
+        TEAMS[u.owner].color,
+        4
+      );
+    }
+
+    for (const b of game.buildings) {
+      if (b.dead) continue;
+      const selected = game.selectedBuildingId === b.id;
+      if (!selected && b.hp >= b.maxHp - 0.5 && b.progress >= 1) continue;
+      const h = game.terrain.heightAt(b.x, b.y) * HSCALE;
+      const p = this.projectPoint(b.x, b.y, h + (b.kind === 'base' ? 52 : 45));
+      if (p.x < -80 || p.y < -80 || p.x > this.w + 80 || p.y > this.h + 80) continue;
+      this.drawBar(p.x, p.y, 52, b.hp / b.maxHp, TEAMS[b.owner].color, 5);
+      if (b.progress < 1) {
+        this.drawBar(p.x, p.y + 7, 52, b.progress, '#ffd27a', 3);
       }
     }
 
@@ -834,23 +1422,63 @@ export class Renderer {
       const h = Math.abs(b.y1 - b.y0);
       ctx.fillStyle = 'rgba(62,240,197,0.07)';
       ctx.fillRect(x, y, w, h);
-      ctx.strokeStyle = 'rgba(120,255,220,0.7)';
+      ctx.strokeStyle = 'rgba(120,255,220,0.75)';
       ctx.lineWidth = 1;
       ctx.strokeRect(x + 0.5, y + 0.5, w, h);
     }
 
-    const g = ctx.createRadialGradient(
-      this.w / 2,
-      this.h / 2,
-      Math.min(this.w, this.h) * 0.38,
-      this.w / 2,
-      this.h / 2,
-      Math.max(this.w, this.h) * 0.78
-    );
-    g.addColorStop(0, 'rgba(0,0,0,0)');
-    g.addColorStop(1, 'rgba(0,0,0,0.42)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, this.w, this.h);
+    if (game.mouse.over && !game.placement) {
+      const tool = game.activeTool;
+      const worker = game.getSelectedUnits().find((u) => u.kind !== 'rocket');
+      if (tool || worker) {
+        const h = game.terrain.heightAt(game.mouse.wx, game.mouse.wy);
+        const zero = game.terrain.zeroWorldCell(game.mouse.wx, game.mouse.wy);
+        let text = zero ? 'ЗЕРОСЛОЙ' : `H ${h >= 0 ? '+' : ''}${h.toFixed(2)}`;
+        let color = zero ? '#3ef0c5' : '#a9c2bc';
+        if (tool) {
+          const def = TOOLS[tool];
+          const check = game.canUseToolAt(tool, game.mouse.wx, game.mouse.wy);
+          text = `${def.name.toUpperCase()} · ${def.cost} E · ${text}`;
+          if (!check.ok) {
+            text = check.reason;
+            color = '#ff8a68';
+          } else {
+            color = def.color;
+          }
+        }
+        this.drawLabel(game.mouse.sx + 16, game.mouse.sy - 28, text, color);
+      }
+    }
+  }
+
+  private drawBar(
+    x: number,
+    y: number,
+    w: number,
+    frac: number,
+    color: string,
+    h: number
+  ): void {
+    const ctx = this.overlayCtx;
+    const f = clamp(frac, 0, 1);
+    ctx.fillStyle = 'rgba(0,0,0,0.65)';
+    ctx.fillRect(x - w / 2, y - h / 2, w, h);
+    ctx.fillStyle = f > 0.45 ? color : '#ff7a52';
+    ctx.fillRect(x - w / 2 + 1, y - h / 2 + 1, (w - 2) * f, h - 2);
+  }
+
+  private drawLabel(x: number, y: number, text: string, color: string): void {
+    const ctx = this.overlayCtx;
+    ctx.font = '10px Consolas, monospace';
+    const tw = ctx.measureText(text).width;
+    const bx = clamp(x, 8, this.w - tw - 18);
+    const by = clamp(y, 8, this.h - 24);
+    ctx.fillStyle = 'rgba(4,10,11,0.82)';
+    ctx.fillRect(bx, by, tw + 12, 17);
+    ctx.strokeStyle = 'rgba(120,240,210,0.18)';
+    ctx.strokeRect(bx + 0.5, by + 0.5, tw + 11, 16);
+    ctx.fillStyle = color;
+    ctx.fillText(text, bx + 6, by + 12);
   }
 
   /* -------------------------------- minimap ------------------------------ */
@@ -864,12 +1492,12 @@ export class Renderer {
     const sy = mh / WORLD_H;
 
     ctx.clearRect(0, 0, mw, mh);
-    ctx.drawImage(this.terrainCanvas, 0, 0, mw, mh);
-
-    ctx.fillStyle = 'rgba(4,10,11,0.18)';
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(this.miniCanvas, 0, 0, mw, mh);
+    ctx.fillStyle = 'rgba(3,8,9,0.16)';
     ctx.fillRect(0, 0, mw, mh);
 
-    ctx.strokeStyle = 'rgba(190,255,235,0.25)';
+    ctx.strokeStyle = 'rgba(190,255,235,0.22)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(MID_X * sx, 0);
@@ -887,39 +1515,54 @@ export class Renderer {
     for (const u of this.game.units) {
       if (u.dead) continue;
       ctx.fillStyle = TEAMS[u.owner].color;
-      ctx.globalAlpha = 0.85;
+      ctx.globalAlpha = 0.9;
       ctx.fillRect(u.x * sx - 1.2, u.y * sy - 1.2, 2.4, 2.4);
     }
     ctx.globalAlpha = 1;
 
     const cam = this.game.camera;
-    const halfW = this.w / (2 * cam.zoom);
-    const halfH = this.h / (2 * cam.zoom);
+    const aspect = this.w / Math.max(1, this.h);
+    const viewW = (BASE_VIEW * aspect) / cam.zoom;
+    const viewH = BASE_VIEW / cam.zoom / Math.sin(PITCH);
     ctx.strokeStyle = 'rgba(255,255,255,0.55)';
     ctx.lineWidth = 1;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, mw, mh);
+    ctx.clip();
     ctx.strokeRect(
-      (cam.x - halfW) * sx,
-      (cam.y - halfH) * sy,
-      halfW * 2 * sx,
-      halfH * 2 * sy
+      (cam.x - viewW / 2) * sx,
+      (cam.y - viewH / 2) * sy,
+      viewW * sx,
+      viewH * sy
     );
+    ctx.restore();
   }
 
   /* -------------------------------- helpers ------------------------------ */
 
-  private roundRect(x: number, y: number, w: number, h: number, r: number): void {
-    const c = this.ctx;
-    const rr = Math.min(r, w / 2, h / 2);
-    c.beginPath();
-    c.moveTo(x + rr, y);
-    c.lineTo(x + w - rr, y);
-    c.quadraticCurveTo(x + w, y, x + w, y + rr);
-    c.lineTo(x + w, y + h - rr);
-    c.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
-    c.lineTo(x + rr, y + h);
-    c.quadraticCurveTo(x, y + h, x, y + h - rr);
-    c.lineTo(x, y + rr);
-    c.quadraticCurveTo(x, y, x + rr, y);
-    c.closePath();
+  private removeObject(obj: THREE.Object3D): void {
+    this.scene.remove(obj);
+    obj.traverse((child) => {
+      if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) {
+        const geo = child.geometry;
+        if (geo && !this.sharedGeos.has(geo)) geo.dispose();
+      }
+    });
+  }
+
+  private clearEntities(): void {
+    for (const vis of this.buildingVisuals.values()) this.removeObject(vis.group);
+    this.buildingVisuals.clear();
+    for (const vis of this.unitVisuals.values()) this.removeObject(vis.group);
+    this.unitVisuals.clear();
+    for (const group of this.projectileVisuals.values()) this.removeObject(group);
+    this.projectileVisuals.clear();
+    for (const mesh of this.markerVisuals.values()) {
+      this.removeObject(mesh);
+      (mesh.material as THREE.Material).dispose();
+    }
+    this.markerVisuals.clear();
+    this.game.particles.length = 0;
   }
 }
