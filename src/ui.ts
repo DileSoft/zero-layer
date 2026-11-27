@@ -388,18 +388,22 @@ export class UI {
 
     const status = document.getElementById('tool-status');
     if (status) {
-      const orders = game.terrainOrders.length;
-      const toolDrain = game.terrainOrderDrain(0);
+      const b = game.brush;
+      const brushDrain = game.brushDrain();
       const workDrain = game.unitWorkDrain(0);
-      const totalDrain = toolDrain + workDrain;
-      if (orders > 0 && workDrain > 0) {
-        status.textContent = `${orders} пр. + работа · −${totalDrain.toFixed(1)} E/с`;
-      } else if (orders > 0) {
-        status.textContent = `${orders} ${plural(orders, ['приказ', 'приказа', 'приказов'])} · −${totalDrain.toFixed(1)} E/с`;
+      if (b && b.tool !== 'erase') {
+        const mult = (0.55 + 1.65 * b.charge).toFixed(1);
+        if (b.paused) {
+          status.textContent = `кисть ×${mult} · пауза`;
+        } else if (workDrain > 0) {
+          status.textContent = `кисть ×${mult} · −${(brushDrain + workDrain).toFixed(1)} E/с`;
+        } else {
+          status.textContent = `кисть ×${mult} · −${brushDrain.toFixed(1)} E/с`;
+        }
       } else if (workDrain > 0) {
         status.textContent = `работа земли · −${workDrain.toFixed(1)} E/с`;
       } else {
-        status.textContent = 'только своя половина';
+        status.textContent = 'удерживай ЛКМ — сильнее';
       }
     }
   }
@@ -437,8 +441,10 @@ export class UI {
       this.banner.classList.remove('hidden');
       this.banner.classList.remove('bad');
       const cost =
-        game.activeTool === 'erase' ? 'отмена приказов' : `${def.costPerSecond} E/с`;
-      this.banner.innerHTML = `ИНСТРУМЕНТ · ${def.name.toUpperCase()}<span class="hint">· ЛКМ применить · ПКМ / Esc выйти</span><span class="hint">· ${cost}</span>`;
+        game.activeTool === 'erase'
+          ? 'отмена работы юнитов'
+          : `${def.costPerSecond} E/с · держи ЛКМ для усиления`;
+      this.banner.innerHTML = `ИНСТРУМЕНТ · ${def.name.toUpperCase()}<span class="hint">· ЛКМ рисовать · ПКМ / Esc выйти</span><span class="hint">· ${cost}</span>`;
       return;
     }
     this.banner.classList.add('hidden');
@@ -517,7 +523,7 @@ export class UI {
     this.panelContent.innerHTML = `
       <div class="panel-empty">
         <div class="ph-title">КОМАНДОВАНИЕ</div>
-        <div class="ph-sub">Выбери базу — откроется стройка. Выбери завод — производство юнитов. Инструменты земли справа (Q / E / R) создают постепенные приказы, ластик (T) их отменяет.</div>
+        <div class="ph-sub">Выбери базу — откроется стройка. Выбери завод — производство юнитов. Инструменты земли справа (Q / E / R) — кисти: рисуй ЛКМ и держи для усиления, ластик (T) отменяет работу юнитов.</div>
         <div class="panel-actions" style="margin-top:2px">
           <button class="action" data-action="select-army">
             <span class="emblem" style="--c:#263c38">A</span>

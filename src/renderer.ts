@@ -5,6 +5,7 @@ import {
   CELL,
   GRID_H,
   GRID_W,
+  HSCALE,
   MID_X,
   TEAMS,
   TOOLS,
@@ -16,7 +17,6 @@ import type { Game } from './game';
 import type { Building, Marker, Unit } from './types';
 import { clamp, lerp } from './utils';
 
-const HSCALE = 22;
 const BASE_VIEW = 780;
 const CAM_DIST = 1150;
 const SKIRT_BOTTOM = -72;
@@ -43,13 +43,9 @@ interface UnitVisual {
   workRing: THREE.Mesh;
 }
 
-interface OrderVisual {
-  group: THREE.Group;
-  disc: THREE.Mesh;
-  ring: THREE.Mesh;
-  targetRing: THREE.Mesh;
-  icon: THREE.Mesh;
-  mats: THREE.MeshBasicMaterial[];
+interface PaintVisual {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
 }
 
 interface WorkAreaVisual {
@@ -114,7 +110,7 @@ export class Renderer {
   private unitVisuals = new Map<number, UnitVisual>();
   private projectileVisuals = new Map<number, THREE.Group>();
   private markerVisuals = new Map<Marker, THREE.Mesh>();
-  private orderVisuals = new Map<number, OrderVisual>();
+  private paintVisuals = new Map<number, PaintVisual>();
   private workAreaVisuals = new Map<number, WorkAreaVisual>();
   private particleGeo: THREE.BufferGeometry;
   private particlePoints: THREE.Points;
@@ -946,7 +942,7 @@ export class Renderer {
     this.syncProjectiles();
     this.syncParticles();
     this.syncMarkers();
-    this.syncOrders();
+    this.syncPaintMarks();
     this.syncWorkAreas();
     this.updateBrush();
     this.updateGhost();
@@ -1463,121 +1459,45 @@ export class Renderer {
     }
   }
 
-  /* ------------------------------ terrain orders ------------------------- */
+  /* ------------------------------ paint marks ---------------------------- */
 
-  private syncOrders(): void {
+  private syncPaintMarks(): void {
     const seen = new Set<number>();
-    for (const o of this.game.terrainOrders) {
-      seen.add(o.id);
-      let vis = this.orderVisuals.get(o.id);
+    for (const m of this.game.paintMarks) {
+      seen.add(m.id);
+      let vis = this.paintVisuals.get(m.id);
       if (!vis) {
-        vis = this.createOrderVisual(o.tool, o.radius);
-        this.orderVisuals.set(o.id, vis);
-        this.scene.add(vis.group);
+        const mat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(m.color),
+          transparent: true,
+          opacity: 0.22,
+          depthWrite: false,
+          depthTest: false,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending
+        });
+        const mesh = new THREE.Mesh(new THREE.CircleGeometry(1, 48), mat);
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.renderOrder = 4;
+        vis = { mesh, mat };
+        this.paintVisuals.set(m.id, vis);
+        this.scene.add(mesh);
       }
-      const def = TOOLS[o.tool];
-      const h = this.game.terrain.heightAt(o.x, o.y) * HSCALE;
-      const pulse = 0.65 + 0.35 * Math.sin(this.game.time * 3.4 + o.id);
-      const paused = o.paused;
-      const color = paused ? '#ffb35a' : def.color;
-      vis.group.position.set(o.x, h + 1.8, o.y);
-      vis.group.visible = true;
-      vis.targetRing.position.y = o.target * HSCALE - (h + 1.8) + 0.9;
-      for (const mat of vis.mats) {
-        mat.color.set(color);
-        if (mat === vis.disc.material) {
-          mat.opacity = (paused ? 0.11 : 0.26) * pulse;
-        } else if (mat === vis.targetRing.material) {
-          mat.opacity = paused ? 0.22 : 0.48;
-        } else if (mat === vis.icon.material) {
-          mat.opacity = paused ? 0.55 : 0.95;
-        } else {
-          mat.opacity = paused ? 0.35 : 0.72 * pulse;
-        }
-      }
-      vis.icon.position.y = 24 + Math.sin(this.game.time * 2.2 + o.id) * 2;
+      const t = clamp(m.life / m.maxLife, 0, 1);
+      const h = this.game.terrain.heightAt(m.x, m.y) * HSCALE;
+      vis.mesh.position.set(m.x, h + 0.6, m.y);
+      vis.mesh.scale.set(m.radius, m.radius, 1);
+      vis.mat.color.set(m.color);
+      vis.mat.opacity = 0.16 * t;
     }
-    for (const [id, vis] of this.orderVisuals) {
+    for (const [id, vis] of this.paintVisuals) {
       if (!seen.has(id)) {
-        this.removeObject(vis.group);
-        for (const m of vis.mats) m.dispose();
-        this.orderVisuals.delete(id);
+        this.scene.remove(vis.mesh);
+        vis.mesh.geometry.dispose();
+        vis.mat.dispose();
+        this.paintVisuals.delete(id);
       }
     }
-  }
-
-  private createOrderVisual(
-    tool: Exclude<keyof typeof TOOLS, 'erase'>,
-    radius: number
-  ): OrderVisual {
-    const def = TOOLS[tool];
-    const discMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(def.color),
-      transparent: true,
-      opacity: 0.26,
-      depthWrite: false,
-      depthTest: false,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending
-    });
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(def.color),
-      transparent: true,
-      opacity: 0.9,
-      depthWrite: false,
-      depthTest: false,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending
-    });
-    const targetMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(def.color),
-      transparent: true,
-      opacity: 0.48,
-      depthWrite: false,
-      depthTest: false,
-      side: THREE.DoubleSide
-    });
-    const iconMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(def.color),
-      transparent: true,
-      opacity: 0.95,
-      depthWrite: false,
-      depthTest: false
-    });
-
-    const disc = new THREE.Mesh(new THREE.CircleGeometry(1, 64), discMat);
-    disc.rotation.x = -Math.PI / 2;
-    disc.scale.set(radius, radius, 1);
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.94, 1, 64), ringMat);
-    ring.rotation.x = -Math.PI / 2;
-    ring.scale.set(radius, radius, 1);
-    const targetRing = new THREE.Mesh(new THREE.RingGeometry(0.74, 0.81, 48), targetMat);
-    targetRing.rotation.x = -Math.PI / 2;
-    targetRing.scale.set(radius * 0.92, radius * 0.92, 1);
-
-    let icon: THREE.Mesh;
-    if (tool === 'flatten') {
-      icon = new THREE.Mesh(new THREE.BoxGeometry(9, 1.4, 2.4), iconMat);
-    } else {
-      icon = new THREE.Mesh(new THREE.ConeGeometry(3.1, 7, 5), iconMat);
-      if (tool === 'dig') icon.rotation.z = Math.PI;
-    }
-    icon.position.y = 24;
-
-    const group = new THREE.Group();
-    group.add(disc);
-    group.add(ring);
-    group.add(targetRing);
-    group.add(icon);
-    group.renderOrder = 30;
-    return {
-      group,
-      disc,
-      ring,
-      targetRing,
-      icon,
-      mats: [discMat, ringMat, targetMat, iconMat]
-    };
   }
 
   private syncWorkAreas(): void {
@@ -1668,14 +1588,19 @@ export class Renderer {
     }
     const def = TOOLS[tool];
     const ok = game.canUseToolAt(tool, game.mouse.wx, game.mouse.wy).ok;
+    const b = game.brush;
+    const active = b != null && b.tool === tool;
+    const charge = active ? b.charge : 0;
+    const paused = active && b.paused;
     const h = game.terrain.heightAt(game.mouse.wx, game.mouse.wy) * HSCALE;
     this.brushGroup.visible = true;
     this.brushGroup.position.set(game.mouse.wx, h + 1.5, game.mouse.wy);
     this.brushGroup.scale.set(def.radius, 1, def.radius);
-    const color = ok ? def.color : '#ff5f45';
+    const color = !ok ? '#ff5f45' : paused ? '#ffb35a' : def.color;
     this.brushFillMat.color.set(color);
     this.brushRingMat.color.set(color);
-    this.brushFillMat.opacity = ok ? 0.075 : 0.12;
+    this.brushFillMat.opacity = !ok ? 0.12 : 0.05 + charge * 0.12;
+    this.brushRingMat.opacity = !ok ? 0.9 : 0.45 + charge * 0.45;
   }
 
   private updateGhost(): void {
@@ -1744,20 +1669,6 @@ export class Renderer {
       }
     }
 
-    for (const o of game.terrainOrders) {
-      const def = TOOLS[o.tool];
-      const centerH = game.terrain.heightAt(o.x, o.y) * HSCALE;
-      const p = this.projectPoint(o.x, o.y, Math.max(centerH, o.target * HSCALE) + 38);
-      if (p.x < -100 || p.y < -100 || p.x > this.w + 100 || p.y > this.h + 100) continue;
-      const status = o.paused ? ' · ПАУЗА' : '';
-      this.drawLabel(
-        p.x,
-        p.y,
-        `${def.name.toUpperCase()} ${Math.round(o.progress * 100)}% · ${o.costPerSecond} E/с${status}`,
-        o.paused ? '#ffb35a' : def.color
-      );
-    }
-
     if (this.dragBox) {
       const b = this.dragBox;
       const x = Math.min(b.x0, b.x1);
@@ -1774,18 +1685,30 @@ export class Renderer {
     if (game.mouse.over && !game.placement) {
       const tool = game.activeTool;
       const worker = game.getSelectedUnits().find((u) => u.kind !== 'rocket');
-      if (tool || worker) {
+      const steep = game.isSteepAt(game.mouse.wx, game.mouse.wy);
+      const anySelected = game.selectedUnits.length > 0;
+      if (tool || worker || (steep && anySelected)) {
         const h = game.terrain.heightAt(game.mouse.wx, game.mouse.wy);
         const zero = game.terrain.zeroWorldCell(game.mouse.wx, game.mouse.wy);
         let text = zero ? 'ЗЕРОСЛОЙ' : `H ${h >= 0 ? '+' : ''}${h.toFixed(2)}`;
         let color = zero ? '#3ef0c5' : '#a9c2bc';
+        if (steep && !tool) {
+          text = 'КРУТОЙ СКЛОН · юниты не проедут';
+          color = '#ff8a68';
+        }
         if (tool) {
           const def = TOOLS[tool];
           const check = game.canUseToolAt(tool, game.mouse.wx, game.mouse.wy);
           if (tool === 'erase') {
-            text = 'ЛАСТИК · ЛКМ отменить приказы';
+            text = 'ЛАСТИК · ЛКМ отменить работу юнитов';
           } else {
-            text = `${def.name.toUpperCase()} · ${def.costPerSecond} E/с · ${text}`;
+            text = `${def.name.toUpperCase()} · ЛКМ рисовать · ${def.costPerSecond} E/с · ${text}`;
+            const b = game.brush;
+            if (b && b.tool === tool) {
+              text = b.paused
+                ? `${def.name.toUpperCase()} · ПАУЗА · не хватает энергии`
+                : `${def.name.toUpperCase()} · ×${(0.55 + 1.65 * b.charge).toFixed(1)} · ${text.split(' · ').slice(1).join(' · ')}`;
+            }
           }
           if (!check.ok) {
             text = check.reason;
@@ -1868,15 +1791,15 @@ export class Renderer {
     }
     ctx.globalAlpha = 1;
 
-    for (const o of this.game.terrainOrders) {
-      const color = TOOLS[o.tool].color;
-      ctx.strokeStyle = color;
-      ctx.fillStyle = color;
-      ctx.globalAlpha = 0.14;
+    for (const m of this.game.paintMarks) {
+      ctx.strokeStyle = m.color;
+      ctx.fillStyle = m.color;
+      const fade = Math.max(0, m.life / m.maxLife);
+      ctx.globalAlpha = 0.16 * fade;
       ctx.beginPath();
-      ctx.arc(o.x * sx, o.y * sy, o.radius * sx, 0, Math.PI * 2);
+      ctx.arc(m.x * sx, m.y * sy, m.radius * sx, 0, Math.PI * 2);
       ctx.fill();
-      ctx.globalAlpha = 0.6;
+      ctx.globalAlpha = 0.6 * fade;
       ctx.stroke();
     }
     ctx.globalAlpha = 1;
@@ -1944,11 +1867,12 @@ export class Renderer {
       (mesh.material as THREE.Material).dispose();
     }
     this.markerVisuals.clear();
-    for (const vis of this.orderVisuals.values()) {
-      this.removeObject(vis.group);
-      for (const m of vis.mats) m.dispose();
+    for (const vis of this.paintVisuals.values()) {
+      this.scene.remove(vis.mesh);
+      vis.mesh.geometry.dispose();
+      vis.mat.dispose();
     }
-    this.orderVisuals.clear();
+    this.paintVisuals.clear();
     for (const vis of this.workAreaVisuals.values()) {
       this.removeObject(vis.group);
       for (const m of vis.mats) m.dispose();

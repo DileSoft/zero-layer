@@ -119,21 +119,32 @@ export interface Building {
   stress: number;
 }
 
-export interface TerrainOrder {
+/** Состояние активного мазка кистью. */
+export interface BrushStroke {
+  tool: TerrainTool;
+  x: number;
+  y: number;
+  lastX: number;
+  lastY: number;
+  originX: number;
+  originY: number;
+  /** 0..1 — насколько долго кисть держат на одном месте. */
+  charge: number;
+  paused: boolean;
+  warned: boolean;
+  eraseTimer: number;
+  markId: number;
+}
+
+/** Полупрозрачный след от кисти, тает после мазка. */
+export interface PaintMark {
   id: number;
-  owner: TeamId;
-  tool: Exclude<TerrainTool, 'erase'>;
   x: number;
   y: number;
   radius: number;
-  target: number;
-  rate: number;
-  costPerSecond: number;
-  startDeviation: number;
-  deviation: number;
-  progress: number;
-  paused: boolean;
-  done: boolean;
+  life: number;
+  maxLife: number;
+  color: string;
 }
 
 export interface Projectile {

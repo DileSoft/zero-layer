@@ -1,17 +1,23 @@
 import {
   BASE_INCOME,
   BASE_POS,
+  BRUSH_CHARGE_TIME,
+  BRUSH_MAX_MULT,
+  BRUSH_MIN_MULT,
+  BRUSH_STAMP_SPACING,
   BUILDINGS,
   CELL,
   DIFFICULTY,
   ENERGY_PER_CELL,
   GRID_H,
   GRID_W,
-  HEIGHT_MAX,
-  HEIGHT_MIN,
+  HSCALE,
+  MAX_CELL_SLOPE,
   MAX_ENERGY,
   MID_X,
+  PAINT_MARK_LIFE,
   PLAYER_ID,
+  ROCKET_MAX_ANGLE,
   START_ENERGY,
   START_LAYOUT,
   TEAMS,
@@ -24,6 +30,7 @@ import {
 import { findPath, lineClear } from './pathfinding';
 import { Terrain } from './terrain';
 import type {
+  BrushStroke,
   Building,
   BuildingKind,
   Camera,
@@ -32,11 +39,11 @@ import type {
   GameStats,
   Marker,
   MouseState,
+  PaintMark,
   Placement,
   Player,
   Projectile,
   TeamId,
-  TerrainOrder,
   TerrainTool,
   Unit,
   UnitKind,
@@ -72,6 +79,10 @@ export class Game {
   }> = [];
   markers: Marker[] = [];
   blocked = new Uint8Array(GRID_W * GRID_H);
+  /** Клетки, куда юниты не могут заехать из-за слишком крутого склона. */
+  steep = new Uint8Array(GRID_W * GRID_H);
+  /** Здания + крутые склоны — для поиска пути. */
+  nav = new Uint8Array(GRID_W * GRID_H);
 
   camera: Camera = {
     x: WORLD_W / 2,
@@ -86,7 +97,8 @@ export class Game {
   selectedBuildingId: number | null = null;
   placement: Placement | null = null;
   activeTool: TerrainTool | null = null;
-  terrainOrders: TerrainOrder[] = [];
+  brush: BrushStroke | null = null;
+  paintMarks: PaintMark[] = [];
 
   difficultyKey: DifficultyKey = 'normal';
   difficulty: DifficultyDef = DIFFICULTY.normal;
@@ -105,6 +117,8 @@ export class Game {
   onGameOver: (() => void) | null = null;
 
   private checkTimer = 0;
+  private navRevision = -1;
+  private navTimer = 0;
 
   constructor(difficulty: DifficultyKey = 'normal') {
     this.reset(difficulty);
@@ -145,6 +159,8 @@ export class Game {
     this.particles = [];
     this.markers = [];
     this.blocked = new Uint8Array(GRID_W * GRID_H);
+    this.steep = new Uint8Array(GRID_W * GRID_H);
+    this.nav = new Uint8Array(GRID_W * GRID_H);
     this.time = 0;
     this.state = 'playing';
     this.winner = null;
@@ -156,8 +172,10 @@ export class Game {
     this.selectedBuildingId = null;
     this.placement = null;
     this.activeTool = null;
-    this.terrainOrders = [];
+    this.brush = null;
+    this.paintMarks = [];
     this.checkTimer = 0;
+    this.navRevision = -1;
 
     this.spawnInitial();
     this.rebuildBlocked();
@@ -368,7 +386,46 @@ export class Game {
         }
       }
     }
+    this.navRevision = -1;
   }
+
+  /** Пересобирает карту проходимости: здания + слишком крутые склоны. */
+  rebuildNav(): void {
+    const t = this.terrain;
+    for (let y = 0; y < GRID_H; y++) {
+      for (let x = 0; x < GRID_W; x++) {
+        const i = y * GRID_W + x;
+        if (this.blocked[i]) {
+          this.steep[i] = 0;
+          this.nav[i] = 1;
+          continue;
+        }
+        const h = t.get(x, y);
+        let slope = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const run = dx !== 0 && dy !== 0 ? Math.SQRT2 : 1;
+            slope = Math.max(slope, Math.abs(t.get(x + dx, y + dy) - h) / run);
+          }
+        }
+        const steep = slope > MAX_CELL_SLOPE ? 1 : 0;
+        this.steep[i] = steep;
+        this.nav[i] = steep;
+      }
+    }
+    this.navRevision = t.revision;
+  }
+
+  /** Слишком крутой склон в точке? */
+  isSteepAt(wx: number, wy: number): boolean {
+    const cx = Math.floor(wx / CELL);
+    const cy = Math.floor(wy / CELL);
+    if (cx < 0 || cy < 0 || cx >= GRID_W || cy >= GRID_H) return true;
+    return this.steep[cy * GRID_W + cx] === 1;
+  }
+
+  /** Перепад высот на клетку по направлению движения. */
 
   tryBuild(owner: TeamId, kind: BuildingKind, wx: number, wy: number): Building | null {
     const check = this.canPlace(kind, wx, wy, owner);
@@ -440,6 +497,7 @@ export class Game {
   startTool(kind: TerrainTool): void {
     if (this.state !== 'playing') return;
     this.placement = null;
+    this.endBrush();
     if (this.activeTool === kind) {
       this.activeTool = null;
       return;
@@ -449,6 +507,7 @@ export class Game {
   }
 
   cancelTool(): void {
+    this.endBrush();
     this.activeTool = null;
   }
 
@@ -469,12 +528,71 @@ export class Game {
     return { ok: true, reason: def.name };
   }
 
-  terrainOrderDrain(owner: TeamId = 0): number {
-    let sum = 0;
-    for (const o of this.terrainOrders) {
-      if (o.owner === owner && !o.done) sum += o.costPerSecond;
+  private brushFitsOwnHalf(x: number, y: number, radius: number): boolean {
+    return (
+      x - radius >= 2 &&
+      y - radius >= 2 &&
+      x + radius <= MID_X - 3 &&
+      y + radius <= WORLD_H - 2
+    );
+  }
+
+  /** Начать мазок кистью (ЛКМ). */
+  beginBrush(wx = this.mouse.wx, wy = this.mouse.wy): boolean {
+    if (!this.activeTool) return false;
+    if (this.state !== 'playing' || this.paused) return false;
+    const tool = this.activeTool;
+    if (tool === 'erase') {
+      this.eraseTerrainOrders(wx, wy);
+      this.brush = {
+        tool,
+        x: wx,
+        y: wy,
+        lastX: wx,
+        lastY: wy,
+        originX: wx,
+        originY: wy,
+        charge: 0,
+        paused: false,
+        warned: false,
+        eraseTimer: 0.14,
+        markId: 0
+      };
+      return true;
     }
-    return sum;
+    const check = this.canUseToolAt(tool, wx, wy);
+    if (!check.ok) {
+      this.notify(check.reason, true);
+      this.sfx('error', wx, wy);
+      return false;
+    }
+    this.brush = {
+      tool,
+      x: wx,
+      y: wy,
+      lastX: wx,
+      lastY: wy,
+      originX: wx,
+      originY: wy,
+      charge: 0,
+      paused: false,
+      warned: false,
+      eraseTimer: 0,
+      markId: 0
+    };
+    this.sfx('toolpick', wx, wy);
+    return true;
+  }
+
+  endBrush(): void {
+    this.brush = null;
+  }
+
+  /** Сколько энергии в секунду ест активная кисть. */
+  brushDrain(): number {
+    const b = this.brush;
+    if (!b || b.tool === 'erase' || b.paused) return 0;
+    return TOOLS[b.tool].costPerSecond;
   }
 
   unitWorkDrain(owner: TeamId = 0): number {
@@ -486,88 +604,143 @@ export class Game {
     return sum;
   }
 
-  createTerrainOrder(wx: number, wy: number): boolean {
-    if (!this.activeTool || this.activeTool === 'erase') return false;
-    if (this.state !== 'playing' || this.paused) return false;
-    const kind = this.activeTool;
-    const def = TOOLS[kind];
-    const check = this.canUseToolAt(kind, wx, wy);
-    if (!check.ok) {
-      this.notify(check.reason, true);
-      this.sfx('error', wx, wy);
-      return false;
+  private applyBrushStamp(
+    tool: Exclude<TerrainTool, 'erase'>,
+    x: number,
+    y: number,
+    mult: number,
+    dt: number
+  ): void {
+    const def = TOOLS[tool];
+    if (tool === 'flatten') {
+      const changed = this.terrain.levelCircle(x, y, def.radius, 0, def.rate * mult, dt);
+      this.stats.flattened += changed;
+    } else {
+      const delta = (tool === 'dig' ? -1 : 1) * def.rate * mult * dt;
+      this.terrain.addCircle(x, y, def.radius, delta);
     }
-    if (this.terrainOrders.length >= 6) {
-      this.notify('Слишком много приказов земли', true);
-      this.sfx('error', wx, wy);
-      return false;
+    if (Math.random() < dt * 10) {
+      const color = tool === 'dig' ? '#c99a68' : tool === 'hill' ? '#9fce7a' : '#7fe8f2';
+      this.addParticles(x + randRange(-8, 8), y + randRange(-8, 8), 1, {
+        color,
+        speed: 20,
+        life: 0.5,
+        size: 1.4,
+        gravity: -5
+      });
     }
-    for (const o of this.terrainOrders) {
-      if (o.tool !== kind) continue;
-      if (dist(wx, wy, o.x, o.y) < o.radius * 0.55) {
-        this.notify('Здесь уже есть такой приказ', true);
-        return false;
-      }
-    }
-
-    let target = 0;
-    if (kind !== 'flatten') {
-      const avg = this.terrain.average(wx, wy, def.radius * 0.7);
-      const delta = kind === 'dig' ? -1.4 : 1.4;
-      target = clamp(avg + delta, HEIGHT_MIN + 0.15, HEIGHT_MAX - 0.15);
-    }
-    const startDeviation = this.terrain.deviation(wx, wy, def.radius * 0.85, target);
-    if (startDeviation < 0.12) {
-      this.notify(kind === 'flatten' ? 'Здесь уже зерослой' : 'Здесь уже нужный уровень');
-      return false;
-    }
-
-    this.terrainOrders.push({
-      id: nextId++,
-      owner: 0,
-      tool: kind,
-      x: wx,
-      y: wy,
-      radius: def.radius,
-      target,
-      rate: def.rate,
-      costPerSecond: def.costPerSecond,
-      startDeviation,
-      deviation: startDeviation,
-      progress: 0,
-      paused: false,
-      done: false
-    });
-    this.addMarker(wx, wy, 'work', def.color);
-    this.addParticles(wx, wy, 8, {
-      color: def.color,
-      speed: 34,
-      life: 0.55,
-      size: 1.8,
-      gravity: 0
-    });
-    this.sfx('toolpick', wx, wy);
-    return true;
   }
 
-  eraseTerrainOrders(wx: number, wy: number): number {
-    if (this.activeTool !== 'erase') return 0;
+  private updateBrush(dt: number): void {
+    const b = this.brush;
+    if (!b) return;
+    if (this.state !== 'playing' || this.paused || !this.mouse.over) return;
+    const def = TOOLS[b.tool];
+    const mx = this.mouse.wx;
+    const my = this.mouse.wy;
+
+    if (b.tool === 'erase') {
+      b.eraseTimer -= dt;
+      const moved = dist(mx, my, b.lastX, b.lastY);
+      if (b.eraseTimer <= 0 && moved > 10) {
+        b.eraseTimer = 0.14;
+        b.lastX = mx;
+        b.lastY = my;
+        this.eraseTerrainOrders(mx, my, true);
+      }
+      return;
+    }
+
+    const radius = def.radius;
+    if (!this.brushFitsOwnHalf(mx, my, radius)) {
+      b.paused = true;
+      if (!b.warned) {
+        b.warned = true;
+        this.notify('Только на своей половине', true);
+      }
+      return;
+    }
+    b.warned = false;
+
+    // чем дольше кисть на одном месте, тем сильнее изменение
+    const still = dist(mx, my, b.originX, b.originY) < Math.max(10, radius * 0.35);
+    if (still) {
+      b.charge = Math.min(1, b.charge + dt / BRUSH_CHARGE_TIME);
+    } else {
+      b.originX = mx;
+      b.originY = my;
+      b.charge = Math.max(0, b.charge - dt / (BRUSH_CHARGE_TIME * 0.5));
+    }
+    const mult = BRUSH_MIN_MULT + (BRUSH_MAX_MULT - BRUSH_MIN_MULT) * b.charge;
+
+    const cost = def.costPerSecond * dt;
+    const p = this.player;
+    if (p.energy < cost) {
+      b.paused = true;
+      return;
+    }
+    p.energy -= cost;
+    b.paused = false;
+
+    // штампы вдоль траектории, чтобы быстрый мазок не оставлял дыр
+    const d = dist(b.lastX, b.lastY, mx, my);
+    const spacing = Math.max(5, radius * BRUSH_STAMP_SPACING);
+    const stamps = Math.max(1, Math.ceil(d / spacing));
+    const stampDt = dt / stamps;
+    for (let i = 1; i <= stamps; i++) {
+      const t = i / stamps;
+      const sx = b.lastX + (mx - b.lastX) * t;
+      const sy = b.lastY + (my - b.lastY) * t;
+      if (!this.brushFitsOwnHalf(sx, sy, radius)) continue;
+      this.applyBrushStamp(b.tool, sx, sy, mult, stampDt);
+    }
+    b.lastX = mx;
+    b.lastY = my;
+    b.x = mx;
+    b.y = my;
+
+    const lastMark = this.paintMarks.find((m) => m.id === b.markId);
+    const markMoved = lastMark ? dist(mx, my, lastMark.x, lastMark.y) : Infinity;
+    if (!lastMark || markMoved > radius * 0.32) {
+      const mark: PaintMark = {
+        id: nextId++,
+        x: mx,
+        y: my,
+        radius,
+        life: PAINT_MARK_LIFE,
+        maxLife: PAINT_MARK_LIFE,
+        color: def.color
+      };
+      this.paintMarks.push(mark);
+      b.markId = mark.id;
+      if (this.paintMarks.length > 120) {
+        this.paintMarks.splice(0, this.paintMarks.length - 120);
+      }
+    } else {
+      lastMark.x = mx;
+      lastMark.y = my;
+      lastMark.life = PAINT_MARK_LIFE;
+      lastMark.color = def.color;
+    }
+  }
+
+  private updatePaintMarks(dt: number): void {
+    for (const m of this.paintMarks) m.life -= dt;
+    this.paintMarks = this.paintMarks.filter((m) => m.life > 0);
+  }
+
+  eraseTerrainOrders(wx: number, wy: number, silent = false): number {
     if (this.state !== 'playing' || this.paused) return 0;
     const def = TOOLS.erase;
-    const check = this.canUseToolAt('erase', wx, wy);
-    if (!check.ok) {
-      this.notify(check.reason, true);
-      this.sfx('error', wx, wy);
+    if (!this.brushFitsOwnHalf(wx, wy, def.radius)) {
+      if (!silent) {
+        this.notify('Только на своей половине', true);
+        this.sfx('error', wx, wy);
+      }
       return 0;
     }
 
     let removed = 0;
-    this.terrainOrders = this.terrainOrders.filter((o) => {
-      if (o.owner !== 0) return true;
-      if (dist(wx, wy, o.x, o.y) > def.radius + o.radius * 0.6) return true;
-      removed++;
-      return false;
-    });
     for (const u of this.units) {
       if (u.dead || u.owner !== 0) continue;
       if (u.order?.type !== 'work') continue;
@@ -577,66 +750,23 @@ export class Game {
       removed++;
     }
 
-    this.addParticles(wx, wy, 14, {
+    this.addParticles(wx, wy, silent ? 4 : 14, {
       color: def.color,
       speed: 55,
       life: 0.5,
       size: 1.8,
       gravity: 8
     });
-    this.addMarker(wx, wy, 'work', def.color);
-    this.sfx('eraser', wx, wy);
-    if (removed > 0) {
-      this.notify(`Отменено приказов: ${removed}`);
-    } else {
-      this.notify('Здесь нет приказов земли');
+    if (!silent) {
+      this.addMarker(wx, wy, 'work', def.color);
+      this.sfx('eraser', wx, wy);
+      if (removed > 0) {
+        this.notify(`Отменено работ: ${removed}`);
+      } else {
+        this.notify('Здесь нет работы юнитов');
+      }
     }
     return removed;
-  }
-
-  private updateTerrainOrders(dt: number): void {
-    if (this.terrainOrders.length === 0) return;
-    for (const o of this.terrainOrders) {
-      if (o.done) continue;
-      const t = this.terrain;
-      let deviation = t.deviation(o.x, o.y, o.radius * 0.85, o.target);
-      o.deviation = deviation;
-      o.progress =
-        o.startDeviation > 0.001 ? clamp(1 - deviation / o.startDeviation, 0, 1) : 1;
-      if (deviation < 0.12) {
-        o.done = true;
-        continue;
-      }
-      const cost = o.costPerSecond * dt;
-      const p = this.players[o.owner];
-      if (p.energy < cost) {
-        o.paused = true;
-        continue;
-      }
-      p.energy -= cost;
-      o.paused = false;
-      const changed = t.levelCircle(o.x, o.y, o.radius, o.target, o.rate, dt);
-      if (o.tool === 'flatten') this.stats.flattened += changed;
-      deviation = t.deviation(o.x, o.y, o.radius * 0.85, o.target);
-      o.deviation = deviation;
-      o.progress =
-        o.startDeviation > 0.001 ? clamp(1 - deviation / o.startDeviation, 0, 1) : 1;
-      if (deviation < 0.12) o.done = true;
-    }
-
-    for (const o of this.terrainOrders) {
-      if (!o.done) continue;
-      this.addParticles(o.x, o.y, 14, {
-        color: TOOLS[o.tool].color,
-        speed: 45,
-        life: 0.7,
-        size: 1.8,
-        gravity: -4
-      });
-      this.addMarker(o.x, o.y, 'move', TOOLS[o.tool].color);
-      this.sfx('done', o.x, o.y);
-    }
-    this.terrainOrders = this.terrainOrders.filter((o) => !o.done);
   }
 
   placeSelected(): boolean {
@@ -841,6 +971,7 @@ export class Game {
       if (other.dead || other.owner === u.owner) continue;
       const d = dist(u.x, u.y, other.x, other.y);
       if (d > range) continue;
+      if (u.kind === 'rocket' && !this.rocketCanHit(u, { x: other.x, y: other.y })) continue;
       if (d < bestScore) {
         best = other;
         bestScore = d;
@@ -850,6 +981,8 @@ export class Game {
       if (b.dead || b.owner === u.owner) continue;
       const d = this.distToTarget(u, b);
       if (d > range) continue;
+      const point = this.targetPoint(u, b);
+      if (u.kind === 'rocket' && !this.rocketCanHit(u, point)) continue;
       const score = d + 30;
       if (score < bestScore) {
         best = b;
@@ -859,9 +992,39 @@ export class Game {
     return best;
   }
 
-  private fireProjectile(u: Unit, target: Unit | Building): void {
+  /** Угол подъёма/спуска ракеты к точке, рад. */
+  private shotAngle(u: Unit, point: Vec): number {
+    const d = Math.max(1, dist(u.x, u.y, point.x, point.y));
+    const dh =
+      (this.terrain.heightAt(point.x, point.y) - this.terrain.heightAt(u.x, u.y)) * HSCALE;
+    return Math.atan2(Math.abs(dh), d);
+  }
+
+  private rocketCanHit(u: Unit, point: Vec): boolean {
+    return this.shotAngle(u, point) <= ROCKET_MAX_ANGLE;
+  }
+
+  /** Минимальная дистанция, с которой ракета достанет цель на такой высоте. */
+  private rocketStandoff(u: Unit, point: Vec): number {
+    const dh = Math.abs(
+      (this.terrain.heightAt(point.x, point.y) - this.terrain.heightAt(u.x, u.y)) * HSCALE
+    );
+    return dh / Math.max(0.05, Math.tan(ROCKET_MAX_ANGLE)) + 6;
+  }
+
+  /** Точка отхода от цели, чтобы угол атаки стал допустимым. */
+  private rocketStandPoint(u: Unit, point: Vec, extra: number): Vec {
+    const d = Math.max(1, dist(u.x, u.y, point.x, point.y));
+    const ux = (u.x - point.x) / d;
+    const uy = (u.y - point.y) / d;
+    const want = Math.min(320, this.rocketStandoff(u, point) + extra);
+    return { x: point.x + ux * want, y: point.y + uy * want };
+  }
+
+  private fireProjectile(u: Unit, target: Unit | Building): boolean {
     const def = UNITS[u.kind];
     const aim = this.targetPoint(u, target);
+    if (u.kind === 'rocket' && !this.rocketCanHit(u, aim)) return false;
     u.cooldown = def.fireCd;
     u.facing = Math.atan2(aim.y - u.y, aim.x - u.x);
     this.projectiles.push({
@@ -882,6 +1045,7 @@ export class Game {
       dead: false
     });
     this.sfx('shoot', u.x, u.y);
+    return true;
   }
 
   private autoAcquire(u: Unit, dt: number): void {
@@ -926,12 +1090,20 @@ export class Game {
       return;
     }
     const d = this.distToTarget(u, target);
+    const tp = this.targetPoint(u, target);
     if (d <= def.range) {
-      if (u.cooldown <= 0) this.fireProjectile(u, target);
+      if (this.rocketCanHit(u, tp)) {
+        if (u.cooldown <= 0) this.fireProjectile(u, target);
+      } else if (u.cooldown <= 0) {
+        // цель слишком высоко/низко — отходим, пока угол не станет допустимым
+        if (this.rocketStandoff(u, tp) < def.range) {
+          const goal = this.rocketStandPoint(u, tp, 4);
+          this.moveUnit(u, goal.x, goal.y, dt, 4);
+        }
+      }
       return;
     }
     if (d < 250 && dist(u.x, u.y, u.anchorX, u.anchorY) < 300) {
-      const tp = this.targetPoint(u, target);
       this.moveUnit(u, tp.x, tp.y, dt, def.range * 0.86);
     }
   }
@@ -1037,11 +1209,17 @@ export class Game {
       u.working = false;
       const def = UNITS[u.kind];
       const d = this.distToTarget(u, target);
+      const tp = this.targetPoint(u, target);
       if (d <= def.range) {
         u.path = null;
-        const tp = this.targetPoint(u, target);
         u.facing = Math.atan2(tp.y - u.y, tp.x - u.x);
-        if (u.cooldown <= 0) this.fireProjectile(u, target);
+        if (u.kind !== 'rocket' || this.rocketCanHit(u, tp)) {
+          if (u.cooldown <= 0) this.fireProjectile(u, target);
+        } else if (this.rocketStandoff(u, tp) < def.range) {
+          // не стреляем в крутую стену над собой — отходим на дистанцию
+          const goal = this.rocketStandPoint(u, tp, 4);
+          this.moveUnit(u, goal.x, goal.y, dt, 4);
+        }
       } else {
         // на марше стреляем по всему, что попало в радиус
         if (u.kind === 'rocket' && u.cooldown <= 0) {
@@ -1062,7 +1240,7 @@ export class Game {
     }
 
     u.repath -= dt;
-    const direct = lineClear(this.blocked, GRID_W, GRID_H, u.x, u.y, tx, ty);
+    const direct = lineClear(this.nav, GRID_W, GRID_H, u.x, u.y, tx, ty);
     const goalMoved = dist(u.pathGoalX, u.pathGoalY, tx, ty) > 10;
 
     if (direct) {
@@ -1077,7 +1255,7 @@ export class Game {
       const sy = Math.floor(u.y / CELL);
       const gx = Math.floor(tx / CELL);
       const gy = Math.floor(ty / CELL);
-      u.path = findPath(this.blocked, GRID_W, GRID_H, sx, sy, gx, gy, 9000);
+      u.path = findPath(this.nav, GRID_W, GRID_H, sx, sy, gx, gy, 9000);
       u.pathIdx = 0;
       u.repath = randRange(1.1, 1.8);
       u.pathGoalX = tx;
@@ -1092,7 +1270,7 @@ export class Game {
       while (
         u.pathIdx < u.path.length - 1 &&
         lineClear(
-          this.blocked,
+          this.nav,
           GRID_W,
           GRID_H,
           u.x,
@@ -1120,18 +1298,73 @@ export class Game {
     const dy = wy - u.y;
     const d = Math.hypot(dx, dy);
     if (d < 0.001) return false;
-    const dirx = dx / d;
-    const diry = dy / d;
+    let dirx = dx / d;
+    let diry = dy / d;
 
+    // Крутой склон непреодолим. Застрявший на склоне юнит может съехать,
+    // иначе пробуем объехать препятствие вдоль склона.
     const h0 = this.terrain.heightAt(u.x, u.y);
+    const step = Math.min(u.speed * dt, d);
+    const probe = Math.max(12, step);
+    const curSteep = this.isSteepAt(u.x, u.y);
+
+    const steepAhead = (rx: number, ry: number): boolean => {
+      for (let t = 4; t <= probe; t += 4) {
+        if (this.isSteepAt(u.x + rx * t, u.y + ry * t)) return true;
+      }
+      return false;
+    };
+    const dirOk = (rx: number, ry: number): boolean => {
+      const ax = u.x + rx * probe;
+      const ay = u.y + ry * probe;
+      if (curSteep) {
+        if (!this.isSteepAt(ax, ay)) return true;
+        // если выхода нет — хотя бы съезжаем вниз
+        return (this.terrain.heightAt(ax, ay) - h0) * CELL / probe < -0.05;
+      }
+      if (steepAhead(rx, ry)) return false;
+      const grade = (this.terrain.heightAt(ax, ay) - h0) * CELL / probe;
+      return Math.abs(grade) <= MAX_CELL_SLOPE;
+    };
+
+    if (!dirOk(dirx, diry)) {
+      let slid = false;
+      let bestScore = Infinity;
+      let bx = dirx;
+      let by = diry;
+      for (const angle of [0.45, -0.45, 0.9, -0.9, 1.35, -1.35, 1.8, -1.8]) {
+        const ca = Math.cos(angle);
+        const sa = Math.sin(angle);
+        const rx = dirx * ca - diry * sa;
+        const ry = dirx * sa + diry * ca;
+        if (!dirOk(rx, ry)) continue;
+        const score = curSteep
+          ? this.terrain.heightAt(u.x + rx * probe, u.y + ry * probe)
+          : Math.abs((this.terrain.heightAt(u.x + rx * probe, u.y + ry * probe) - h0) * CELL / probe);
+        if (score < bestScore) {
+          bestScore = score;
+          bx = rx;
+          by = ry;
+          slid = true;
+        }
+      }
+      if (!slid) {
+        u.path = null;
+        u.repath = 0.35;
+        return false;
+      }
+      dirx = bx;
+      diry = by;
+    }
+
     const h1 = this.terrain.heightAt(u.x + dirx * 14, u.y + diry * 14);
     const grade = clamp(h1 - h0, -1.2, 1.2);
     const slopeFactor = clamp(1 - grade * 0.85, 0.5, 1.55);
     const speed = u.speed * slopeFactor;
-    const step = Math.min(speed * dt, d);
+    const moveStep = Math.min(speed * dt, d);
 
-    u.x += dirx * step;
-    u.y += diry * step;
+    u.x += dirx * moveStep;
+    u.y += diry * moveStep;
     u.facing = Math.atan2(diry, dirx);
     u.bob += dt * (1.6 + speed * 0.03);
     return dist(u.x, u.y, tx, ty) <= stopDist;
@@ -1378,7 +1611,13 @@ export class Game {
     this.time += dt;
     this.bot?.update(dt);
     this.updateEconomy(dt);
-    this.updateTerrainOrders(dt);
+    this.updateBrush(dt);
+    this.updatePaintMarks(dt);
+    this.navTimer -= dt;
+    if (this.navTimer <= 0 && this.terrain.revision !== this.navRevision) {
+      this.rebuildNav();
+      this.navTimer = 0.2;
+    }
     this.updateBuildings(dt);
     for (const u of this.units) this.updateUnit(u, dt);
     this.resolveCollisions();
@@ -1511,7 +1750,8 @@ export class Game {
       this.winner = !pAlive && !eAlive ? null : pAlive ? 0 : 1;
       this.placement = null;
       this.activeTool = null;
-      this.terrainOrders = [];
+      this.brush = null;
+      this.paintMarks = [];
       this.sfx(this.winner === 0 ? 'victory' : 'defeat', 0, 0);
       this.onGameOver?.();
     }

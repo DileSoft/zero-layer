@@ -21,6 +21,22 @@ export const HEIGHT_MAX = 2.2;
 export const ZERO_TOL = 0.22;
 export const SLOPE_TOL = 0.11;
 
+/** Вертикальный масштаб 3D-рельефа (единицы мира на единицу высоты). */
+export const HSCALE = 22;
+
+/** Максимальный перепад высот на клетку, который юнит может преодолеть. */
+export const MAX_CELL_SLOPE = 0.58;
+
+/** Максимальный угол подъёма/спуска ракеты, рад. */
+export const ROCKET_MAX_ANGLE = 0.55;
+
+/** Кисть: время удержания до полной силы и множители. */
+export const BRUSH_CHARGE_TIME = 1.5;
+export const BRUSH_MIN_MULT = 0.55;
+export const BRUSH_MAX_MULT = 2.2;
+export const BRUSH_STAMP_SPACING = 0.42;
+export const PAINT_MARK_LIFE = 1.25;
+
 export const ENERGY_PER_CELL = 0.024;
 export const BASE_INCOME = 4;
 export const START_ENERGY = 150;
@@ -152,9 +168,9 @@ export const TOOLS: Record<TerrainTool, ToolDef> = {
   flatten: {
     key: 'flatten',
     name: 'Ровнять',
-    desc: 'Постепенно выровнять участок до зерослоя.',
+    desc: 'Кисть выводит грунт в зерослой. Держи дольше — сильнее.',
     costPerSecond: 6,
-    rate: 0.45,
+    rate: 0.55,
     radius: 34,
     color: '#6ff5ff',
     glyph: '=',
@@ -163,9 +179,9 @@ export const TOOLS: Record<TerrainTool, ToolDef> = {
   dig: {
     key: 'dig',
     name: 'Копать',
-    desc: 'Постепенно вырыть воронку на своей территории.',
+    desc: 'Кисть роет воронку. Держи дольше — глубже.',
     costPerSecond: 5,
-    rate: 0.45,
+    rate: 0.7,
     radius: 30,
     color: '#d1915c',
     glyph: '▼',
@@ -174,9 +190,9 @@ export const TOOLS: Record<TerrainTool, ToolDef> = {
   hill: {
     key: 'hill',
     name: 'Насыпать',
-    desc: 'Постепенно насыпать холм на своей территории.',
+    desc: 'Кисть насыпает холм. Держи дольше — выше.',
     costPerSecond: 5,
-    rate: 0.45,
+    rate: 0.7,
     radius: 30,
     color: '#93d46a',
     glyph: '▲',
@@ -185,7 +201,7 @@ export const TOOLS: Record<TerrainTool, ToolDef> = {
   erase: {
     key: 'erase',
     name: 'Ластик',
-    desc: 'Отменить приказы терраформирования в области.',
+    desc: 'Отменяет работу юнитов-терраформеров в области.',
     costPerSecond: 0,
     rate: 0,
     radius: 42,

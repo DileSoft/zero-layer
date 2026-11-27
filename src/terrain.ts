@@ -18,6 +18,8 @@ export class Terrain {
   readonly zero: Uint8Array;
   readonly zeroCount: [number, number] = [0, 0];
   readonly seed: number;
+  /** Растёт при каждом изменении рельефа — для пересборки навигации. */
+  revision = 0;
 
   private dirty: Rect | null = null;
 
@@ -322,6 +324,7 @@ export class Terrain {
     const ax1 = Math.min(this.w, Math.ceil(x1));
     const ay1 = Math.min(this.h, Math.ceil(y1));
     if (ax1 <= ax0 || ay1 <= ay0) return;
+    this.revision++;
     if (!this.dirty) {
       this.dirty = { x0: ax0, y0: ay0, x1: ax1, y1: ay1 };
     } else {

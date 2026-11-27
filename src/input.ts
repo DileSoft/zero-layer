@@ -56,6 +56,7 @@ export class Input {
       this.keys.clear();
       this.rotating = false;
       this.dragging = false;
+      this.game.endBrush();
     });
   }
 
@@ -93,11 +94,7 @@ export class Input {
         return;
       }
       if (game.activeTool) {
-        if (game.activeTool === 'erase') {
-          game.eraseTerrainOrders(game.mouse.wx, game.mouse.wy);
-        } else {
-          game.createTerrainOrder(game.mouse.wx, game.mouse.wy);
-        }
+        game.beginBrush(game.mouse.wx, game.mouse.wy);
         return;
       }
       this.dragging = true;
@@ -159,6 +156,7 @@ export class Input {
       return;
     }
     if (e.button !== 0) return;
+    game.endBrush();
 
     if (this.dragging) {
       this.dragging = false;
