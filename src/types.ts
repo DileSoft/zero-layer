@@ -63,6 +63,7 @@ export interface BuildingDef {
 export type Order =
   | { type: 'move'; x: number; y: number }
   | { type: 'attack'; targetId: number }
+  | { type: 'attackGround'; x: number; y: number }
   | { type: 'work'; x: number; y: number };
 
 export interface Unit {

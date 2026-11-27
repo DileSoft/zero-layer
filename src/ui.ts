@@ -635,16 +635,16 @@ export class UI {
       return `<div class="sel-chip"><span class="emblem" style="--c:${u.color}">${UNIT_GLYPH[k]}</span><b>${u.name}</b> ×${counts[k]}</div>`;
     }).join('');
 
-    let headSub = 'ПКМ: идти · атака · работа';
+    let headSub = 'ПКМ: ехать · Ctrl+ПКМ: работать / удар';
     let note = '';
     if (single) {
       const def = UNITS[single.kind];
       headSub = def.name;
       if (single.kind === 'rocket') {
-        note = 'Автоматически стреляет по врагам в радиусе. <b>ПКМ</b> по врагу — сосредоточенный огонь.';
+        note = 'Автоматически стреляет по врагам в радиусе. <b>ПКМ</b> по врагу — сосредоточенный огонь, <b>Ctrl+ПКМ</b> по земле — удар по точке.';
       } else {
         const cost = UNITS[single.kind].work?.energyPerSecond ?? 0;
-        note = `ПКМ по земле — приступить к работе. Юнит будет работать, пока участок не станет готов. Работа стоит <b>${cost} энергии/с</b>.`;
+        note = `<b>ПКМ</b> — просто ехать. <b>Ctrl+ПКМ</b> по земле — приступить к работе; юнит будет работать, пока участок не станет готов. Работа стоит <b>${cost} энергии/с</b>.`;
       }
     }
 

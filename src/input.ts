@@ -111,7 +111,7 @@ export class Input {
         game.cancelTool();
         return;
       }
-      this.issueContextCommand();
+      this.issueContextCommand(e.ctrlKey || e.metaKey);
     }
   }
 
@@ -218,7 +218,7 @@ export class Input {
     if (!e.shiftKey) game.clearSelection();
   }
 
-  private issueContextCommand(): void {
+  private issueContextCommand(act: boolean): void {
     const game = this.game;
     const b = game.getSelectedBuilding();
     if (b && b.kind === 'factory' && b.progress >= 1) {
@@ -231,7 +231,7 @@ export class Input {
     const enemyUnit = game.unitAt(game.mouse.wx, game.mouse.wy, 1);
     const enemyBuilding = game.buildingAt(game.mouse.wx, game.mouse.wy, 1);
     const target = enemyUnit ?? enemyBuilding;
-    game.issueOrders(units, game.mouse.wx, game.mouse.wy, target);
+    game.issueOrders(units, game.mouse.wx, game.mouse.wy, target, act ? 'act' : 'move');
   }
 
   private onWheel(e: WheelEvent): void {

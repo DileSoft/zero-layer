@@ -884,7 +884,8 @@ export class Game {
     units: Unit[],
     wx: number,
     wy: number,
-    target: Unit | Building | null = null
+    target: Unit | Building | null = null,
+    mode: 'auto' | 'move' | 'act' = 'auto'
   ): void {
     if (units.length === 0) return;
     const enemyTarget = target && !target.dead && target.owner !== units[0].owner ? target : null;
@@ -910,8 +911,14 @@ export class Game {
         u.order = { type: 'attack', targetId: enemyTarget.id };
         u.anchorX = enemyTarget.x;
         u.anchorY = enemyTarget.y;
-      } else if (u.kind === 'rocket') {
+      } else if (mode === 'move') {
         u.order = { type: 'move', x: px, y: py };
+      } else if (u.kind === 'rocket') {
+        if (mode === 'act' && !enemyTarget) {
+          u.order = { type: 'attackGround', x: px, y: py };
+        } else {
+          u.order = { type: 'move', x: px, y: py };
+        }
       } else if (enemyTarget) {
         u.order = { type: 'move', x: px, y: py };
       } else {
@@ -921,6 +928,11 @@ export class Game {
 
     if (enemyTarget) {
       this.addMarker(enemyTarget.x, enemyTarget.y, 'attack', TEAMS[owner].color);
+    } else if (mode === 'move') {
+      this.addMarker(wx, wy, 'move', TEAMS[owner].color);
+    } else if (mode === 'act') {
+      const shooters = units.some((u) => u.kind === 'rocket');
+      this.addMarker(wx, wy, shooters ? 'attack' : 'work', TEAMS[owner].color);
     } else {
       const builders = units.some((u) => u.kind !== 'rocket');
       this.addMarker(wx, wy, builders ? 'work' : 'move', TEAMS[owner].color);
@@ -1021,10 +1033,8 @@ export class Game {
     return { x: point.x + ux * want, y: point.y + uy * want };
   }
 
-  private fireProjectile(u: Unit, target: Unit | Building): boolean {
+  private launchProjectile(u: Unit, aim: Vec, targetId: number | null): void {
     const def = UNITS[u.kind];
-    const aim = this.targetPoint(u, target);
-    if (u.kind === 'rocket' && !this.rocketCanHit(u, aim)) return false;
     u.cooldown = def.fireCd;
     u.facing = Math.atan2(aim.y - u.y, aim.x - u.x);
     this.projectiles.push({
@@ -1036,7 +1046,7 @@ export class Game {
       py: u.y,
       tx: aim.x,
       ty: aim.y,
-      targetId: target.id,
+      targetId,
       speed: 320,
       damage: def.damage,
       splash: def.splash,
@@ -1045,6 +1055,19 @@ export class Game {
       dead: false
     });
     this.sfx('shoot', u.x, u.y);
+  }
+
+  private fireProjectile(u: Unit, target: Unit | Building): boolean {
+    const aim = this.targetPoint(u, target);
+    if (u.kind === 'rocket' && !this.rocketCanHit(u, aim)) return false;
+    this.launchProjectile(u, aim, target.id);
+    return true;
+  }
+
+  /** Выстрел по точке на земле (Ctrl + ПКМ). */
+  private fireAtPoint(u: Unit, point: Vec): boolean {
+    if (u.kind === 'rocket' && !this.rocketCanHit(u, point)) return false;
+    this.launchProjectile(u, point, null);
     return true;
   }
 
@@ -1177,6 +1200,30 @@ export class Game {
       if (u.kind === 'rocket' && u.cooldown <= 0) {
         const near = this.nearestEnemyInRange(u, UNITS[u.kind].range);
         if (near) this.fireProjectile(u, near);
+      }
+      return;
+    }
+
+    if (order.type === 'attackGround') {
+      if (u.kind !== 'rocket') {
+        u.order = null;
+        return;
+      }
+      u.working = false;
+      const def = UNITS[u.kind];
+      const point = { x: order.x, y: order.y };
+      const d = dist(u.x, u.y, point.x, point.y);
+      if (d <= def.range) {
+        u.path = null;
+        u.facing = Math.atan2(point.y - u.y, point.x - u.x);
+        if (this.rocketCanHit(u, point)) {
+          if (u.cooldown <= 0) this.fireAtPoint(u, point);
+        } else if (this.rocketStandoff(u, point) < def.range) {
+          const goal = this.rocketStandPoint(u, point, 4);
+          this.moveUnit(u, goal.x, goal.y, dt, 4);
+        }
+      } else {
+        this.moveUnit(u, point.x, point.y, dt, 4);
       }
       return;
     }
