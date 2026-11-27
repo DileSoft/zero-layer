@@ -22,6 +22,7 @@ import {
   TEAMS,
   TOOLS,
   UNITS,
+  WORK_STANDOFF,
   WORLD_H,
   WORLD_W,
   ZERO_TOL
@@ -922,7 +923,11 @@ export class Game {
       } else if (enemyTarget) {
         u.order = { type: 'move', x: px, y: py };
       } else {
-        u.order = { type: 'work', x: px, y: py };
+        const work = UNITS[u.kind].work;
+        // Бот работает с безопасной дистанции, чтобы не насыпать холм под собой.
+        const ratio = mode === 'auto' ? WORK_STANDOFF : 1;
+        const reach = work ? Math.max(6, work.radius * ratio) : 6;
+        u.order = { type: 'work', x: px, y: py, reach };
       }
     });
 

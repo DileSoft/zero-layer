@@ -272,7 +272,9 @@ export class Bot {
     if (this.harassTimer < 34) return;
     const diggers = this.ownUnits('digger').filter((u) => !u.order);
     const hills = this.ownUnits('hill').filter((u) => !u.order);
-    const unit = this.nextDigger ? diggers[0] : hills[0];
+    const pool = this.nextDigger ? diggers : hills;
+    const fallback = this.nextDigger ? hills : diggers;
+    const unit = pool[0] ?? fallback[0];
     if (!unit) return;
 
     const target = this.findEnemyFlatSpot();
@@ -312,8 +314,21 @@ export class Bot {
   private rescueStuck(): void {
     const t = this.game.time;
     for (const u of this.ownUnits()) {
-      if (u.stuckTimer < 2.2 || !this.nearSteep(u)) continue;
-      if ((this.rescueCooldown.get(u.id) ?? 0) > t) continue;
+      const ready = (this.rescueCooldown.get(u.id) ?? 0) <= t;
+      if (u.stuckTimer < 2.2) {
+        // Юнит просто стоит на крутом склоне после работы — уводим его
+        // на ближайшую проходимую землю, иначе следующая поездка сорвётся.
+        if (ready && !u.order && this.game.isSteepAt(u.x, u.y)) {
+          const open = this.findOpenSpot(u, u.x >= MID_X) ?? this.findOpenSpot(u, false);
+          if (open) {
+            this.rescueCooldown.set(u.id, t + 8);
+            this.game.issueOrders([u], open.x, open.y, null, 'move');
+            this.game.addMarker(open.x, open.y, 'move', '#ff7a4d');
+          }
+        }
+        continue;
+      }
+      if (!this.nearSteep(u) || !ready) continue;
       this.rescueCooldown.set(u.id, t + 12);
       if (u.x >= MID_X + 46) {
         if (this.rescueJobs.length < 2) this.rescueWithTerraform(u);

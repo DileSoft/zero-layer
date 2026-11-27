@@ -37,6 +37,9 @@ export const BRUSH_MAX_MULT = 2.2;
 export const BRUSH_STAMP_SPACING = 0.42;
 export const PAINT_MARK_LIFE = 1.25;
 
+/** Насколько дальше радиуса работы стоит юнит, чтобы не попасть на свой же склон. */
+export const WORK_STANDOFF = 1.45;
+
 export const ENERGY_PER_CELL = 0.024;
 export const BASE_INCOME = 4;
 export const START_ENERGY = 150;
