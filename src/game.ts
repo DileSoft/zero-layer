@@ -19,7 +19,6 @@ import {
   PLAYER_ID,
   ROCKET_MAX_ANGLE,
   START_ENERGY,
-  START_LAYOUT,
   TEAMS,
   TOOLS,
   UNITS,
@@ -190,12 +189,6 @@ export class Game {
     for (const side of [0, 1] as TeamId[]) {
       const base = BASE_POS[side];
       this.addBuilding(side, 'base', base.x, base.y, true);
-      const sign = side === 0 ? 1 : -1;
-      for (const item of START_LAYOUT) {
-        const x = base.x + item.dx * sign;
-        const y = base.y + item.dy;
-        this.spawnUnit(side, item.kind, x, y);
-      }
     }
   }
 

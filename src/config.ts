@@ -241,13 +241,5 @@ export const DIFFICULTY: Record<DifficultyKey, DifficultyDef> = {
   }
 };
 
-export const START_LAYOUT: Array<{ kind: UnitKind; dx: number; dy: number }> = [
-  { kind: 'rocket', dx: -80, dy: -65 },
-  { kind: 'rocket', dx: -92, dy: 62 },
-  { kind: 'digger', dx: -58, dy: 92 },
-  { kind: 'hill', dx: -102, dy: 2 },
-  { kind: 'flatten', dx: -52, dy: -92 }
-];
-
 export const PLAYER_ID: TeamId = 0;
 export const BOT_ID: TeamId = 1;
