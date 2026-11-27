@@ -44,6 +44,10 @@ export const WORK_STANDOFF = 1.45;
 export const CRACK_MIN_DELAY = 5;
 export const CRACK_MAX_DELAY = 15;
 export const CRACK_GROW_TIME = 12;
+/** Суммарное смещение обычной трещины. */
+export const CRACK_DEPTH = 0.04;
+/** Дополнительное смещение глубокой трещины. */
+export const CRACK_DEEP_DEPTH = 0.08;
 
 /** Случайные события рельефа: обвалы и метеориты. */
 export const COLLAPSE_FIRST = 24;

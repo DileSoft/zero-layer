@@ -115,7 +115,7 @@ export class Renderer {
   private meteorGeo: THREE.IcosahedronGeometry;
   private meteorMat: THREE.MeshBasicMaterial;
   private crackGeo: THREE.BufferGeometry | null = null;
-  private crackLines: THREE.LineSegments | null = null;
+  private crackMesh: THREE.Mesh | null = null;
   private crackPositions: Float32Array | null = null;
   private lastCrackVisual = -1;
   private workAreaVisuals = new Map<number, WorkAreaVisual>();
@@ -673,25 +673,26 @@ export class Renderer {
     this.scene.add(line);
 
     const cgeo = new THREE.BufferGeometry();
-    this.crackPositions = new Float32Array(12000 * 6);
+    this.crackPositions = new Float32Array(9000 * 9);
     cgeo.setAttribute(
       'position',
       new THREE.BufferAttribute(this.crackPositions, 3)
     );
     cgeo.setDrawRange(0, 0);
     this.crackGeo = cgeo;
-    const cracks = new THREE.LineSegments(
+    const cracks = new THREE.Mesh(
       cgeo,
-      new THREE.LineBasicMaterial({
-        color: 0x0a0d0b,
+      new THREE.MeshBasicMaterial({
+        color: 0x0d120f,
         transparent: true,
-        opacity: 0.92,
-        depthWrite: false
+        opacity: 0.9,
+        depthWrite: false,
+        side: THREE.DoubleSide
       })
     );
     cracks.frustumCulled = false;
     cracks.renderOrder = 3;
-    this.crackLines = cracks;
+    this.crackMesh = cracks;
     this.scene.add(cracks);
     this.lastCrackVisual = -1;
 
@@ -728,11 +729,11 @@ export class Renderer {
       this.skirt.geometry.dispose();
       this.skirt = null;
     }
-    if (this.crackLines) {
-      this.scene.remove(this.crackLines);
-      this.crackLines.geometry.dispose();
-      (this.crackLines.material as THREE.Material).dispose();
-      this.crackLines = null;
+    if (this.crackMesh) {
+      this.scene.remove(this.crackMesh);
+      this.crackMesh.geometry.dispose();
+      (this.crackMesh.material as THREE.Material).dispose();
+      this.crackMesh = null;
     }
     this.crackGeo = null;
     this.crackPositions = null;
@@ -1511,39 +1512,58 @@ export class Renderer {
     const geo = this.crackGeo;
     if (!pos || !geo) return;
     const t = this.game.terrain;
-    const max = pos.length / 6;
+    const max = pos.length / 9;
     let n = 0;
 
-    const put = (x0: number, y0: number, x1: number, y1: number): boolean => {
+    const putTri = (
+      cx: number,
+      cy: number,
+      a: number,
+      len: number,
+      wid: number
+    ): boolean => {
       if (n >= max) return false;
-      pos[n * 6] = x0;
-      pos[n * 6 + 1] = t.heightAt(x0, y0) * HSCALE + 1.6;
-      pos[n * 6 + 2] = y0;
-      pos[n * 6 + 3] = x1;
-      pos[n * 6 + 4] = t.heightAt(x1, y1) * HSCALE + 1.6;
-      pos[n * 6 + 5] = y1;
+      const pts: Array<[number, number]> = [
+        [cx + Math.cos(a) * len, cy + Math.sin(a) * len],
+        [cx + Math.cos(a + 2.35) * wid, cy + Math.sin(a + 2.35) * wid],
+        [cx + Math.cos(a - 2.35) * wid, cy + Math.sin(a - 2.35) * wid]
+      ];
+      for (let k = 0; k < 3; k++) {
+        const [px, py] = pts[k];
+        const b = n * 9 + k * 3;
+        pos[b] = px;
+        pos[b + 1] = t.heightAt(px, py) * HSCALE + 1.4;
+        pos[b + 2] = py;
+      }
       n++;
       return true;
     };
 
     for (let y = 0; y < GRID_H && n < max; y++) {
       for (let x = 0; x < GRID_W && n < max; x++) {
-        if (!t.zero[y * GRID_W + x]) continue;
         const c = t.crack[y * GRID_W + x];
         if (c < 0.03) continue;
         const cx = (x + 0.5) * CELL;
         const cy = (y + 0.5) * CELL;
         const seed = ((x * 73856093) ^ (y * 19349663)) >>> 0;
-        if (seed % 3 !== 0) continue;
         const a = (seed % 6283) / 1000;
-        const len = 4 + c * 9;
-        const dx = Math.cos(a) * len * 0.5;
-        const dy = Math.sin(a) * len * 0.5;
-        put(cx - dx, cy - dy, cx + dx, cy + dy);
+        const deep = t.isDeepCrack(x, y);
+        const len = deep ? 2.8 + c * 4 : 1.5 + c * 2.2;
+        const wid = deep ? 1.6 + c * 2 : 1 + c * 1.2;
+        putTri(cx, cy, a, len, wid);
+        if (deep && c > 0.65 && (seed & 1) === 0) {
+          putTri(
+            cx + Math.cos(a + 2.6) * 2.4,
+            cy + Math.sin(a + 2.6) * 2.4,
+            a + 1.7,
+            len * 0.55,
+            wid * 0.55
+          );
+        }
       }
     }
 
-    geo.setDrawRange(0, n * 2);
+    geo.setDrawRange(0, n * 3);
     geo.attributes.position.needsUpdate = true;
   }
 

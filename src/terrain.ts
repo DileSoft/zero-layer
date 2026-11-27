@@ -1,6 +1,8 @@
 import {
   BASE_POS,
   CELL,
+  CRACK_DEEP_DEPTH,
+  CRACK_DEPTH,
   CRACK_GROW_TIME,
   CRACK_MAX_DELAY,
   CRACK_MIN_DELAY,
@@ -179,8 +181,8 @@ export class Terrain {
   }
 
   /**
-   * Рост трещин на зерослое. Пока это визуальное старение слоя:
-   * клетка остаётся зерослоем, но выглядит повреждённой.
+   * Рост трещин на зерослое. Трещины реально двигают грунт: клетки
+   * соседних «плит» проседают или приподнимаются, образуя разломы.
    */
   updateCracks(dt: number): void {
     for (let i = 0; i < this.zero.length; i++) {
@@ -191,8 +193,43 @@ export class Terrain {
         continue;
       }
       if (this.crack[i] >= 1) continue;
-      this.crack[i] = Math.min(1, this.crack[i] + dt / CRACK_GROW_TIME);
+      const prev = this.crack[i];
+      const next = Math.min(1, prev + dt / CRACK_GROW_TIME);
+      this.crack[i] = next;
+
+      const cx = i % this.w;
+      const cy = (i / this.w) | 0;
+      const deep = this.isDeepCrack(cx, cy);
+      const sign = this.crackSign(cx, cy);
+      let changed = false;
+      for (const step of [0.25, 0.5, 0.75, 1]) {
+        if (prev < step && next >= step) {
+          const drop = (CRACK_DEPTH + (deep ? CRACK_DEEP_DEPTH : 0)) / 4;
+          this.heights[i] = clamp(
+            this.heights[i] + sign * drop,
+            HEIGHT_MIN,
+            HEIGHT_MAX
+          );
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.markDirty(cx, cy, cx + 1, cy + 1);
+        this.refreshZero(cx, cy, cx, cy);
+      }
     }
+  }
+
+  /** Есть ли в клетке глубокая трещина, сильнее двигающая грунт. */
+  isDeepCrack(cx: number, cy: number): boolean {
+    return (cx + cy * 2) % 11 === 0 || (cx * 2 - cy) % 17 === 0;
+  }
+
+  /** Направление смещения плиты: соседние клетки двигаются вместе. */
+  private crackSign(cx: number, cy: number): number {
+    const px = (cx / 5) | 0;
+    const py = (cy / 5) | 0;
+    return (((px * 73856093) ^ (py * 19349663)) >>> 0) & 1 ? 1 : -1;
   }
 
   addCircle(wx: number, wy: number, radius: number, delta: number): number {
