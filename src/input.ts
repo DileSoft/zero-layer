@@ -19,12 +19,11 @@ export class Input {
 
   private keys = new Set<string>();
   private dragging = false;
-  private panning = false;
-  private painting = false;
+  private rotating = false;
   private dragStartX = 0;
   private dragStartY = 0;
-  private panLastX = 0;
-  private panLastY = 0;
+  private rotLastX = 0;
+  private rotLastY = 0;
 
   constructor(app: AppRef) {
     this.app = app;
@@ -40,6 +39,9 @@ export class Input {
     window.addEventListener('mousemove', (e) => this.onMouseMove(e));
     window.addEventListener('mouseup', (e) => this.onMouseUp(e));
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('auxclick', (e) => {
+      if (e.button === 1) e.preventDefault();
+    });
     canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     canvas.addEventListener('mouseleave', () => {
       this.game.mouse.over = false;
@@ -52,7 +54,8 @@ export class Input {
     window.addEventListener('keyup', (e) => this.onKeyUp(e));
     window.addEventListener('blur', () => {
       this.keys.clear();
-      this.painting = false;
+      this.rotating = false;
+      this.dragging = false;
     });
   }
 
@@ -75,9 +78,9 @@ export class Input {
     this.updateMouse(e);
 
     if (e.button === 1) {
-      this.panning = true;
-      this.panLastX = e.clientX;
-      this.panLastY = e.clientY;
+      this.rotating = true;
+      this.rotLastX = e.clientX;
+      this.rotLastY = e.clientY;
       e.preventDefault();
       return;
     }
@@ -90,8 +93,11 @@ export class Input {
         return;
       }
       if (game.activeTool) {
-        this.painting = true;
-        game.useTool(game.mouse.wx, game.mouse.wy);
+        if (game.activeTool === 'erase') {
+          game.eraseTerrainOrders(game.mouse.wx, game.mouse.wy);
+        } else {
+          game.createTerrainOrder(game.mouse.wx, game.mouse.wy);
+        }
         return;
       }
       this.dragging = true;
@@ -116,20 +122,16 @@ export class Input {
     const game = this.game;
     this.updateMouse(e);
 
-    if (this.panning) {
+    if (this.rotating) {
       const cam = game.camera;
-      const dx = (e.clientX - this.panLastX) / cam.zoom;
-      const dy = (e.clientY - this.panLastY) / cam.zoom;
-      cam.x -= dx;
-      cam.y -= dy;
-      this.panLastX = e.clientX;
-      this.panLastY = e.clientY;
+      const dx = e.clientX - this.rotLastX;
+      const dy = e.clientY - this.rotLastY;
+      this.rotLastX = e.clientX;
+      this.rotLastY = e.clientY;
+      cam.yaw -= dx * 0.006;
+      cam.pitch = clamp(cam.pitch + dy * 0.0045, 0.52, 1.3);
       this.renderer.clampCamera();
       return;
-    }
-
-    if (this.painting && game.activeTool && (e.buttons & 1) !== 0 && game.mouse.over) {
-      game.useTool(game.mouse.wx, game.mouse.wy);
     }
 
     if (this.dragging) {
@@ -153,11 +155,10 @@ export class Input {
   private onMouseUp(e: MouseEvent): void {
     const game = this.game;
     if (e.button === 1) {
-      this.panning = false;
+      this.rotating = false;
       return;
     }
     if (e.button !== 0) return;
-    this.painting = false;
 
     if (this.dragging) {
       this.dragging = false;
@@ -330,6 +331,10 @@ export class Input {
       game.startTool('hill');
       return;
     }
+    if (key === 't') {
+      game.startTool('erase');
+      return;
+    }
 
     const digit = Number(key);
     if (digit >= 1 && digit <= 4) {
@@ -365,7 +370,7 @@ export class Input {
     if (this.keys.has('d') || this.keys.has('arrowright')) dx += 1;
 
     const mouse = game.mouse;
-    if (mouse.over && !this.dragging && !this.panning) {
+    if (mouse.over && !this.dragging && !this.rotating) {
       const edge = 16;
       if (mouse.sx < edge) dx -= 1;
       if (mouse.sx > this.renderer.w - edge) dx += 1;
@@ -376,8 +381,15 @@ export class Input {
     if (dx !== 0 || dy !== 0) {
       const len = Math.hypot(dx, dy) || 1;
       const speed = 720 / cam.zoom;
-      cam.x += (dx / len) * speed * dt;
-      cam.y += (dy / len) * speed * dt;
+      const yaw = cam.yaw;
+      const rightX = Math.cos(yaw);
+      const rightY = -Math.sin(yaw);
+      const fwdX = -Math.sin(yaw);
+      const fwdY = -Math.cos(yaw);
+      const mx = (dx * rightX - dy * fwdX) / len;
+      const my = (dx * rightY - dy * fwdY) / len;
+      cam.x += mx * speed * dt;
+      cam.y += my * speed * dt;
       this.renderer.clampCamera();
     }
 

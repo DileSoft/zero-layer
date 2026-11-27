@@ -82,7 +82,7 @@ export const UNITS: Record<UnitKind, UnitDef> = {
     fireCd: 0,
     damage: 0,
     splash: 0,
-    work: { kind: 'dig', radius: 30, target: -1.75, rate: 0.72 },
+    work: { kind: 'dig', radius: 30, target: -1.75, rate: 0.72, energyPerSecond: 2.2 },
     color: '#d1915c',
     glyph: 'V',
     desc: 'Роет рвы. Ломает зерослой врага.'
@@ -100,7 +100,7 @@ export const UNITS: Record<UnitKind, UnitDef> = {
     fireCd: 0,
     damage: 0,
     splash: 0,
-    work: { kind: 'hill', radius: 30, target: 1.75, rate: 0.72 },
+    work: { kind: 'hill', radius: 30, target: 1.75, rate: 0.72, energyPerSecond: 2.2 },
     color: '#93d46a',
     glyph: 'A',
     desc: 'Насыпает холмы. Замедляет врага.'
@@ -118,7 +118,7 @@ export const UNITS: Record<UnitKind, UnitDef> = {
     fireCd: 0,
     damage: 0,
     splash: 0,
-    work: { kind: 'flatten', radius: 38, target: 0, rate: 0.55 },
+    work: { kind: 'flatten', radius: 38, target: 0, rate: 0.55, energyPerSecond: 2.8 },
     color: '#5fd8e8',
     glyph: '=',
     desc: 'Выводит грунт в зерослой. Основа экономики.'
@@ -146,14 +146,15 @@ export const BUILDINGS: Record<'base' | 'factory', BuildingDef> = {
   }
 };
 
-export const TOOL_ORDER: TerrainTool[] = ['flatten', 'dig', 'hill'];
+export const TOOL_ORDER: TerrainTool[] = ['flatten', 'dig', 'hill', 'erase'];
 
 export const TOOLS: Record<TerrainTool, ToolDef> = {
   flatten: {
     key: 'flatten',
     name: 'Ровнять',
-    desc: 'Мгновенно выровнять участок до зерослоя.',
-    cost: 18,
+    desc: 'Постепенно выровнять участок до зерослоя.',
+    costPerSecond: 6,
+    rate: 0.45,
     radius: 34,
     color: '#6ff5ff',
     glyph: '=',
@@ -162,8 +163,9 @@ export const TOOLS: Record<TerrainTool, ToolDef> = {
   dig: {
     key: 'dig',
     name: 'Копать',
-    desc: 'Вырыть воронку на своей территории.',
-    cost: 14,
+    desc: 'Постепенно вырыть воронку на своей территории.',
+    costPerSecond: 5,
+    rate: 0.45,
     radius: 30,
     color: '#d1915c',
     glyph: '▼',
@@ -172,12 +174,24 @@ export const TOOLS: Record<TerrainTool, ToolDef> = {
   hill: {
     key: 'hill',
     name: 'Насыпать',
-    desc: 'Насыпать холм на своей территории.',
-    cost: 14,
+    desc: 'Постепенно насыпать холм на своей территории.',
+    costPerSecond: 5,
+    rate: 0.45,
     radius: 30,
     color: '#93d46a',
     glyph: '▲',
     hotkey: 'R'
+  },
+  erase: {
+    key: 'erase',
+    name: 'Ластик',
+    desc: 'Отменить приказы терраформирования в области.',
+    costPerSecond: 0,
+    rate: 0,
+    radius: 42,
+    color: '#ff6a52',
+    glyph: '⌫',
+    hotkey: 'T'
   }
 };
 

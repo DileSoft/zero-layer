@@ -18,7 +18,6 @@ import { clamp, lerp } from './utils';
 
 const HSCALE = 22;
 const BASE_VIEW = 780;
-const PITCH = THREE.MathUtils.degToRad(46);
 const CAM_DIST = 1150;
 const SKIRT_BOTTOM = -72;
 
@@ -42,6 +41,23 @@ interface UnitVisual {
   group: THREE.Group;
   ring: THREE.Mesh;
   workRing: THREE.Mesh;
+}
+
+interface OrderVisual {
+  group: THREE.Group;
+  disc: THREE.Mesh;
+  ring: THREE.Mesh;
+  targetRing: THREE.Mesh;
+  icon: THREE.Mesh;
+  mats: THREE.MeshBasicMaterial[];
+}
+
+interface WorkAreaVisual {
+  group: THREE.Group;
+  disc: THREE.Mesh;
+  ring: THREE.Mesh;
+  targetRing: THREE.Mesh;
+  mats: THREE.MeshBasicMaterial[];
 }
 
 export class Renderer {
@@ -84,6 +100,7 @@ export class Renderer {
   private terrainMat: THREE.MeshStandardMaterial;
   private zeroMat: THREE.PointsMaterial;
   private hullMat: THREE.MeshStandardMaterial;
+  private glassMat: THREE.MeshStandardMaterial;
   private teamMats: THREE.MeshStandardMaterial[] = [];
   private teamDarkMats: THREE.MeshStandardMaterial[] = [];
   private teamRingMats: THREE.MeshBasicMaterial[] = [];
@@ -97,6 +114,8 @@ export class Renderer {
   private unitVisuals = new Map<number, UnitVisual>();
   private projectileVisuals = new Map<number, THREE.Group>();
   private markerVisuals = new Map<Marker, THREE.Mesh>();
+  private orderVisuals = new Map<number, OrderVisual>();
+  private workAreaVisuals = new Map<number, WorkAreaVisual>();
   private particleGeo: THREE.BufferGeometry;
   private particlePoints: THREE.Points;
   private particlePos: Float32Array;
@@ -185,6 +204,11 @@ export class Renderer {
       color: 0x2a4042,
       roughness: 0.7,
       metalness: 0.3
+    });
+    this.glassMat = new THREE.MeshStandardMaterial({
+      color: 0x0e2428,
+      roughness: 0.18,
+      metalness: 0.75
     });
     this.skirtMat = new THREE.MeshStandardMaterial({
       color: 0x081214,
@@ -490,6 +514,8 @@ export class Renderer {
   fitCamera(): void {
     const cam = this.game.camera;
     cam.zoom = 1.45;
+    cam.yaw = 0;
+    cam.pitch = 0.8;
     cam.x = BASE_POS[0].x + 200;
     cam.y = WORLD_H / 2;
     this.clampCamera();
@@ -497,19 +523,16 @@ export class Renderer {
 
   clampCamera(): void {
     const cam = this.game.camera;
-    const aspect = this.w / Math.max(1, this.h);
     cam.zoom = clamp(cam.zoom, 0.55, 3.2);
-    const viewW = (BASE_VIEW * aspect) / cam.zoom;
-    const viewH = BASE_VIEW / cam.zoom / Math.sin(PITCH);
-    const margin = 70;
-    if (viewW >= WORLD_W) cam.x = WORLD_W / 2;
-    else cam.x = clamp(cam.x, viewW / 2 - margin, WORLD_W - viewW / 2 + margin);
-    if (viewH >= WORLD_H) cam.y = WORLD_H / 2;
-    else cam.y = clamp(cam.y, viewH / 2 - margin, WORLD_H - viewH / 2 + margin);
+    cam.pitch = clamp(cam.pitch, 0.52, 1.3);
+    // камера может смотреть за край карты — это лучше, чем рывок при повороте
+    cam.x = clamp(cam.x, 0, WORLD_W);
+    cam.y = clamp(cam.y, 0, WORLD_H);
   }
 
   private updateCamera(): void {
     const cam = this.game.camera;
+    cam.pitch = clamp(cam.pitch, 0.52, 1.3);
     const aspect = this.w / Math.max(1, this.h);
     const viewH = BASE_VIEW / cam.zoom;
     const viewW = viewH * aspect;
@@ -527,7 +550,12 @@ export class Renderer {
     const sz = shake > 0 ? Math.cos(this.game.time * 57 + 0.4) * shake * 0.7 : 0;
     const tx = cam.x + sx;
     const tz = cam.y + sz;
-    camera.position.set(tx, Math.sin(PITCH) * CAM_DIST, tz + Math.cos(PITCH) * CAM_DIST);
+    const horiz = Math.cos(cam.pitch) * CAM_DIST;
+    camera.position.set(
+      tx + Math.sin(cam.yaw) * horiz,
+      Math.sin(cam.pitch) * CAM_DIST,
+      tz + Math.cos(cam.yaw) * horiz
+    );
     camera.lookAt(tx, 0, tz);
     camera.updateMatrixWorld();
   }
@@ -918,6 +946,8 @@ export class Renderer {
     this.syncProjectiles();
     this.syncParticles();
     this.syncMarkers();
+    this.syncOrders();
+    this.syncWorkAreas();
     this.updateBrush();
     this.updateGhost();
     this.updateCamera();
@@ -1162,49 +1192,149 @@ export class Renderer {
     baseRing.position.y = 2.4;
     group.add(baseRing);
 
-    if (u.kind === 'rocket') {
-      const body = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.8, 6.5, 6), typeMat);
-      body.position.y = 5.2;
-      body.castShadow = true;
-      group.add(body);
-      const barrel = new THREE.Mesh(new THREE.BoxGeometry(10, 2.6, 2.6), typeMat);
-      barrel.position.set(2.8, 6.8, 0);
-      barrel.castShadow = true;
-      group.add(barrel);
-    } else if (u.kind === 'digger') {
-      const body = new THREE.Mesh(new THREE.BoxGeometry(8, 6, 8), typeMat);
-      body.position.y = 5;
-      body.castShadow = true;
-      group.add(body);
-      const drill = new THREE.Mesh(new THREE.ConeGeometry(3, 7, 6), typeMat);
-      drill.rotation.z = -Math.PI / 2;
-      drill.position.set(6.5, 5, 0);
-      drill.castShadow = true;
-      group.add(drill);
-    } else if (u.kind === 'hill') {
-      const mound = new THREE.Mesh(new THREE.ConeGeometry(7, 8, 7), typeMat);
-      mound.position.y = 5.5;
-      mound.castShadow = true;
-      group.add(mound);
-      const scoop = new THREE.Mesh(new THREE.BoxGeometry(7, 2.4, 6), typeMat);
-      scoop.position.set(3.5, 5, 3.5);
-      group.add(scoop);
+    // общее шасси
+    const chassis = new THREE.Mesh(new THREE.BoxGeometry(9, 3, 7.4), teamDarkMat);
+    chassis.position.y = 3.5;
+    chassis.castShadow = true;
+    chassis.receiveShadow = true;
+    group.add(chassis);
+
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(9.1, 0.45, 7.5), ringMat);
+    stripe.position.y = 4.35;
+    group.add(stripe);
+
+    if (u.kind === 'digger') {
+      for (const z of [-3.9, 3.9]) {
+        const track = new THREE.Mesh(new THREE.BoxGeometry(9.6, 2.2, 2.3), this.hullMat);
+        track.position.set(0, 2.2, z);
+        track.castShadow = true;
+        group.add(track);
+      }
     } else {
-      const pad = new THREE.Mesh(new THREE.BoxGeometry(10, 3.4, 8), typeMat);
-      pad.position.y = 4.2;
-      pad.castShadow = true;
-      group.add(pad);
-      const roller = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, 11, 8), typeMat);
-      roller.rotation.z = Math.PI / 2;
-      roller.position.set(0, 3.2, 0);
-      roller.castShadow = true;
-      group.add(roller);
+      for (const x of [-2.7, 2.9]) {
+        for (const z of [-3.9, 3.9]) {
+          const wheel = new THREE.Mesh(
+            new THREE.CylinderGeometry(1.8, 1.8, 1.7, 8),
+            this.hullMat
+          );
+          wheel.rotation.x = Math.PI / 2;
+          wheel.position.set(x, 2.1, z);
+          wheel.castShadow = true;
+          group.add(wheel);
+        }
+      }
     }
 
-    const lamp = new THREE.Mesh(new THREE.SphereGeometry(1.1, 6, 6), teamMat);
+    const cab = new THREE.Mesh(new THREE.BoxGeometry(4.2, 3.4, 4.8), teamDarkMat);
+    cab.position.set(-1.9, 6.1, 0);
+    cab.castShadow = true;
+    group.add(cab);
+
+    const windshield = new THREE.Mesh(new THREE.BoxGeometry(0.45, 1.6, 3.8), this.glassMat);
+    windshield.position.set(0.3, 6.6, 0);
+    group.add(windshield);
+
+    if (u.kind === 'rocket') {
+      const turret = new THREE.Mesh(new THREE.CylinderGeometry(3.4, 3.8, 1.8, 8), this.hullMat);
+      turret.position.set(0.4, 5.6, 0);
+      turret.castShadow = true;
+      group.add(turret);
+      for (const z of [-1.55, 1.55]) {
+        const tube = new THREE.Mesh(new THREE.BoxGeometry(7.4, 1.9, 2), typeMat);
+        tube.position.set(2.4, 6.7, z);
+        tube.castShadow = true;
+        group.add(tube);
+        const rim = new THREE.Mesh(new THREE.BoxGeometry(0.8, 2.3, 2.4), this.hullMat);
+        rim.position.set(6.2, 6.7, z);
+        group.add(rim);
+      }
+      const radar = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 3.2, 5), typeMat);
+      radar.position.set(-0.6, 8.9, -2.1);
+      group.add(radar);
+      const dish = new THREE.Mesh(new THREE.SphereGeometry(0.9, 6, 6), typeMat);
+      dish.position.set(-0.6, 10.5, -2.1);
+      group.add(dish);
+    } else if (u.kind === 'digger') {
+      const boom = new THREE.Mesh(new THREE.BoxGeometry(7.6, 1.15, 1.5), this.hullMat);
+      boom.position.set(3.5, 5.4, 0);
+      boom.rotation.z = -0.22;
+      boom.castShadow = true;
+      group.add(boom);
+      const drill = new THREE.Mesh(new THREE.ConeGeometry(2.5, 6.4, 7), typeMat);
+      drill.rotation.z = -Math.PI / 2;
+      drill.position.set(7.9, 4.4, 0);
+      drill.castShadow = true;
+      group.add(drill);
+      const chute = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.2, 4.6), typeMat);
+      chute.position.set(-3.8, 5.4, 2.6);
+      chute.castShadow = true;
+      group.add(chute);
+      const tank = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.5, 4.5, 8), typeMat);
+      tank.rotation.x = Math.PI / 2;
+      tank.position.set(-3.4, 6, -2);
+      group.add(tank);
+    } else if (u.kind === 'hill') {
+      const blade = new THREE.Mesh(new THREE.BoxGeometry(2.2, 3.6, 8.6), typeMat);
+      blade.position.set(4.8, 3.4, 0);
+      blade.rotation.z = -0.08;
+      blade.castShadow = true;
+      group.add(blade);
+      const edge = new THREE.Mesh(new THREE.BoxGeometry(0.7, 3.8, 8.8), this.hullMat);
+      edge.position.set(5.9, 3.1, 0);
+      edge.castShadow = true;
+      group.add(edge);
+      for (const z of [-2, 2]) {
+        const arm = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.55, 0.8), this.hullMat);
+        arm.position.set(1.7, 4.7, z);
+        arm.rotation.z = 0.14;
+        group.add(arm);
+      }
+      const hopper = new THREE.Mesh(new THREE.BoxGeometry(4.4, 2.8, 6), typeMat);
+      hopper.position.set(-3.3, 6.1, 0);
+      hopper.castShadow = true;
+      group.add(hopper);
+      const load = new THREE.Mesh(new THREE.ConeGeometry(2.7, 2.2, 7), typeMat);
+      load.position.set(-3.3, 8.3, 0);
+      group.add(load);
+    } else {
+      const drum = new THREE.Mesh(
+        new THREE.CylinderGeometry(3.2, 3.2, 8.8, 12),
+        typeMat
+      );
+      drum.rotation.x = Math.PI / 2;
+      drum.position.set(4.3, 3.2, 0);
+      drum.castShadow = true;
+      group.add(drum);
+      for (const z of [-3.2, 3.2]) {
+        const arm = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.7, 1), this.hullMat);
+        arm.position.set(3.2, 4.4, z);
+        group.add(arm);
+      }
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 7.4, 6), this.hullMat);
+      bar.rotation.x = Math.PI / 2;
+      bar.position.set(-4.2, 4.8, 0);
+      group.add(bar);
+      const nozzle = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.8, 5.4), typeMat);
+      nozzle.position.set(-4.6, 4.2, 0);
+      group.add(nozzle);
+    }
+
+    for (const z of [-2.6, 2.6]) {
+      const light = new THREE.Mesh(new THREE.SphereGeometry(0.45, 5, 5), ringMat);
+      light.position.set(4.6, 5.5, z);
+      group.add(light);
+    }
+    const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 3.4, 4), typeMat);
+    antenna.position.set(-3.8, 8, -2.4);
+    group.add(antenna);
+    const antennaTip = new THREE.Mesh(new THREE.SphereGeometry(0.35, 5, 5), ringMat);
+    antennaTip.position.set(-3.8, 9.7, -2.4);
+    group.add(antennaTip);
+
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(1.0, 6, 6), teamMat);
     lamp.position.y = 9.4;
     group.add(lamp);
-    group.scale.setScalar(1.6);
+    group.scale.setScalar(1.5);
 
     const ring = new THREE.Mesh(new THREE.TorusGeometry(r + 3.5, 0.7, 6, 32), this.selectMat);
     ring.rotation.x = -Math.PI / 2;
@@ -1333,6 +1463,200 @@ export class Renderer {
     }
   }
 
+  /* ------------------------------ terrain orders ------------------------- */
+
+  private syncOrders(): void {
+    const seen = new Set<number>();
+    for (const o of this.game.terrainOrders) {
+      seen.add(o.id);
+      let vis = this.orderVisuals.get(o.id);
+      if (!vis) {
+        vis = this.createOrderVisual(o.tool, o.radius);
+        this.orderVisuals.set(o.id, vis);
+        this.scene.add(vis.group);
+      }
+      const def = TOOLS[o.tool];
+      const h = this.game.terrain.heightAt(o.x, o.y) * HSCALE;
+      const pulse = 0.65 + 0.35 * Math.sin(this.game.time * 3.4 + o.id);
+      const paused = o.paused;
+      const color = paused ? '#ffb35a' : def.color;
+      vis.group.position.set(o.x, h + 1.8, o.y);
+      vis.group.visible = true;
+      vis.targetRing.position.y = o.target * HSCALE - (h + 1.8) + 0.9;
+      for (const mat of vis.mats) {
+        mat.color.set(color);
+        if (mat === vis.disc.material) {
+          mat.opacity = (paused ? 0.11 : 0.26) * pulse;
+        } else if (mat === vis.targetRing.material) {
+          mat.opacity = paused ? 0.22 : 0.48;
+        } else if (mat === vis.icon.material) {
+          mat.opacity = paused ? 0.55 : 0.95;
+        } else {
+          mat.opacity = paused ? 0.35 : 0.72 * pulse;
+        }
+      }
+      vis.icon.position.y = 24 + Math.sin(this.game.time * 2.2 + o.id) * 2;
+    }
+    for (const [id, vis] of this.orderVisuals) {
+      if (!seen.has(id)) {
+        this.removeObject(vis.group);
+        for (const m of vis.mats) m.dispose();
+        this.orderVisuals.delete(id);
+      }
+    }
+  }
+
+  private createOrderVisual(
+    tool: Exclude<keyof typeof TOOLS, 'erase'>,
+    radius: number
+  ): OrderVisual {
+    const def = TOOLS[tool];
+    const discMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(def.color),
+      transparent: true,
+      opacity: 0.26,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending
+    });
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(def.color),
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending
+    });
+    const targetMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(def.color),
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide
+    });
+    const iconMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(def.color),
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+      depthTest: false
+    });
+
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(1, 64), discMat);
+    disc.rotation.x = -Math.PI / 2;
+    disc.scale.set(radius, radius, 1);
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.94, 1, 64), ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.scale.set(radius, radius, 1);
+    const targetRing = new THREE.Mesh(new THREE.RingGeometry(0.74, 0.81, 48), targetMat);
+    targetRing.rotation.x = -Math.PI / 2;
+    targetRing.scale.set(radius * 0.92, radius * 0.92, 1);
+
+    let icon: THREE.Mesh;
+    if (tool === 'flatten') {
+      icon = new THREE.Mesh(new THREE.BoxGeometry(9, 1.4, 2.4), iconMat);
+    } else {
+      icon = new THREE.Mesh(new THREE.ConeGeometry(3.1, 7, 5), iconMat);
+      if (tool === 'dig') icon.rotation.z = Math.PI;
+    }
+    icon.position.y = 24;
+
+    const group = new THREE.Group();
+    group.add(disc);
+    group.add(ring);
+    group.add(targetRing);
+    group.add(icon);
+    group.renderOrder = 30;
+    return {
+      group,
+      disc,
+      ring,
+      targetRing,
+      icon,
+      mats: [discMat, ringMat, targetMat, iconMat]
+    };
+  }
+
+  private syncWorkAreas(): void {
+    const seen = new Set<number>();
+    for (const u of this.game.units) {
+      if (u.dead || u.order?.type !== 'work') continue;
+      const work = UNITS[u.kind].work;
+      if (!work) continue;
+      seen.add(u.id);
+      let vis = this.workAreaVisuals.get(u.id);
+      if (!vis) {
+        vis = this.createWorkAreaVisual(u.owner);
+        this.workAreaVisuals.set(u.id, vis);
+        this.scene.add(vis.group);
+      }
+      const order = u.order;
+      const h = this.game.terrain.heightAt(order.x, order.y) * HSCALE;
+      const pulse = 0.6 + 0.4 * Math.sin(this.game.time * 3 + u.id);
+      const active = u.working;
+      vis.group.position.set(order.x, h + 1.7, order.y);
+      vis.group.scale.set(work.radius, 1, work.radius);
+      vis.targetRing.position.y = work.target * HSCALE - (h + 1.7) + 0.8;
+      for (const mat of vis.mats) {
+        if (mat === vis.disc.material) mat.opacity = (active ? 0.18 : 0.07) * pulse;
+        else if (mat === vis.targetRing.material) mat.opacity = active ? 0.42 : 0.18;
+        else mat.opacity = active ? 0.72 * pulse : 0.25;
+      }
+    }
+    for (const [id, vis] of this.workAreaVisuals) {
+      if (!seen.has(id)) {
+        this.removeObject(vis.group);
+        for (const m of vis.mats) m.dispose();
+        this.workAreaVisuals.delete(id);
+      }
+    }
+  }
+
+  private createWorkAreaVisual(owner: 0 | 1): WorkAreaVisual {
+    const color = new THREE.Color(TEAMS[owner].color);
+    const discMat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.12,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending
+    });
+    const ringMat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.7,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending
+    });
+    const targetMat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.4,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide
+    });
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(1, 48), discMat);
+    disc.rotation.x = -Math.PI / 2;
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.94, 1, 48), ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    const targetRing = new THREE.Mesh(new THREE.RingGeometry(0.74, 0.81, 40), targetMat);
+    targetRing.rotation.x = -Math.PI / 2;
+    const group = new THREE.Group();
+    group.add(disc);
+    group.add(ring);
+    group.add(targetRing);
+    group.renderOrder = 25;
+    return { group, disc, ring, targetRing, mats: [discMat, ringMat, targetMat] };
+  }
+
   /* ----------------------------- brush & ghost --------------------------- */
 
   private updateBrush(): void {
@@ -1369,7 +1693,8 @@ export class Renderer {
     this.ghostEdges.scale.set(size, 10, size);
     this.ghostRing.scale.set(size * 0.6, size * 0.6, 1);
     this.ghostRing.position.set(0, -4.7, 0);
-    const color = pl.valid ? '#3ef0c5' : '#ff5f45';
+    const quality = this.game.foundationQuality(pl.kind, pl.x, pl.y);
+    const color = !pl.valid ? '#ff5f45' : quality.stable ? '#3ef0c5' : '#ffc857';
     this.ghostFillMat.color.set(color);
     this.ghostEdgeMat.color.set(color);
     this.ghostRingMat.color.set(color);
@@ -1404,7 +1729,9 @@ export class Renderer {
     for (const b of game.buildings) {
       if (b.dead) continue;
       const selected = game.selectedBuildingId === b.id;
-      if (!selected && b.hp >= b.maxHp - 0.5 && b.progress >= 1) continue;
+      if (!selected && b.hp >= b.maxHp - 0.5 && b.progress >= 1 && b.stress <= 0.5) {
+        continue;
+      }
       const h = game.terrain.heightAt(b.x, b.y) * HSCALE;
       const p = this.projectPoint(b.x, b.y, h + (b.kind === 'base' ? 52 : 45));
       if (p.x < -80 || p.y < -80 || p.x > this.w + 80 || p.y > this.h + 80) continue;
@@ -1412,6 +1739,23 @@ export class Renderer {
       if (b.progress < 1) {
         this.drawBar(p.x, p.y + 7, 52, b.progress, '#ffd27a', 3);
       }
+      if (b.stress > 0.5) {
+        this.drawLabel(p.x, p.y - 25, `⚠ −${b.stress.toFixed(0)} HP/с`, '#ff9a6b');
+      }
+    }
+
+    for (const o of game.terrainOrders) {
+      const def = TOOLS[o.tool];
+      const centerH = game.terrain.heightAt(o.x, o.y) * HSCALE;
+      const p = this.projectPoint(o.x, o.y, Math.max(centerH, o.target * HSCALE) + 38);
+      if (p.x < -100 || p.y < -100 || p.x > this.w + 100 || p.y > this.h + 100) continue;
+      const status = o.paused ? ' · ПАУЗА' : '';
+      this.drawLabel(
+        p.x,
+        p.y,
+        `${def.name.toUpperCase()} ${Math.round(o.progress * 100)}% · ${o.costPerSecond} E/с${status}`,
+        o.paused ? '#ffb35a' : def.color
+      );
     }
 
     if (this.dragBox) {
@@ -1438,7 +1782,11 @@ export class Renderer {
         if (tool) {
           const def = TOOLS[tool];
           const check = game.canUseToolAt(tool, game.mouse.wx, game.mouse.wy);
-          text = `${def.name.toUpperCase()} · ${def.cost} E · ${text}`;
+          if (tool === 'erase') {
+            text = 'ЛАСТИК · ЛКМ отменить приказы';
+          } else {
+            text = `${def.name.toUpperCase()} · ${def.costPerSecond} E/с · ${text}`;
+          }
           if (!check.ok) {
             text = check.reason;
             color = '#ff8a68';
@@ -1520,22 +1868,55 @@ export class Renderer {
     }
     ctx.globalAlpha = 1;
 
-    const cam = this.game.camera;
-    const aspect = this.w / Math.max(1, this.h);
-    const viewW = (BASE_VIEW * aspect) / cam.zoom;
-    const viewH = BASE_VIEW / cam.zoom / Math.sin(PITCH);
+    for (const o of this.game.terrainOrders) {
+      const color = TOOLS[o.tool].color;
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.globalAlpha = 0.14;
+      ctx.beginPath();
+      ctx.arc(o.x * sx, o.y * sy, o.radius * sx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 0.6;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    this.updateCamera();
     ctx.strokeStyle = 'rgba(255,255,255,0.55)';
     ctx.lineWidth = 1;
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, 0, mw, mh);
     ctx.clip();
-    ctx.strokeRect(
-      (cam.x - viewW / 2) * sx,
-      (cam.y - viewH / 2) * sy,
-      viewW * sx,
-      viewH * sy
-    );
+    ctx.beginPath();
+    const corners: Array<[number, number]> = [
+      [0, 0],
+      [this.w, 0],
+      [this.w, this.h],
+      [0, this.h]
+    ];
+    let started = false;
+    for (const [px, py] of corners) {
+      this.pointerNdc.set((px / this.w) * 2 - 1, -(py / this.h) * 2 + 1);
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      const hit = this.raycaster.ray.intersectPlane(
+        this.groundPlane,
+        this.planeHit.set(0, 0, 0)
+      );
+      if (!hit) continue;
+      const x = hit.x * sx;
+      const y = hit.z * sy;
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
+    if (started) {
+      ctx.closePath();
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -1563,6 +1944,16 @@ export class Renderer {
       (mesh.material as THREE.Material).dispose();
     }
     this.markerVisuals.clear();
+    for (const vis of this.orderVisuals.values()) {
+      this.removeObject(vis.group);
+      for (const m of vis.mats) m.dispose();
+    }
+    this.orderVisuals.clear();
+    for (const vis of this.workAreaVisuals.values()) {
+      this.removeObject(vis.group);
+      for (const m of vis.mats) m.dispose();
+    }
+    this.workAreaVisuals.clear();
     this.game.particles.length = 0;
   }
 }

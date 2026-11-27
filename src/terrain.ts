@@ -58,7 +58,7 @@ export class Terrain {
     // землю всё равно придётся ровнять.
     for (const p of BASE_POS) {
       const radius = 154;
-      const inner = 86;
+      const inner = 120;
       const cx = p.x / CELL;
       const cy = p.y / CELL;
       const rc = radius / CELL;
@@ -76,7 +76,7 @@ export class Terrain {
           if (d > rc) continue;
           const strength = 1 - smoothstep(clamp((d - ic) / (rc - ic), 0, 1));
           const i = y * this.w + x;
-          this.heights[i] = lerp(this.heights[i], 0.35, strength);
+          this.heights[i] = lerp(this.heights[i], 0.02, strength);
         }
       }
     }
@@ -237,6 +237,29 @@ export class Terrain {
       this.refreshZero(x0, y0, x1, y1);
     }
     return changed;
+  }
+
+  average(wx: number, wy: number, radius: number): number {
+    const cx = wx / CELL - 0.5;
+    const cy = wy / CELL - 0.5;
+    const rc = radius / CELL;
+    const x0 = Math.max(0, Math.floor(cx - rc));
+    const x1 = Math.min(this.w - 1, Math.ceil(cx + rc));
+    const y0 = Math.max(0, Math.floor(cy - rc));
+    const y1 = Math.min(this.h - 1, Math.ceil(cy + rc));
+    const r2 = radius * radius;
+    let sum = 0;
+    let n = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const dx = (x + 0.5) * CELL - wx;
+        const dy = (y + 0.5) * CELL - wy;
+        if (dx * dx + dy * dy > r2) continue;
+        sum += this.heights[y * this.w + x];
+        n++;
+      }
+    }
+    return n > 0 ? sum / n : this.heightAt(wx, wy);
   }
 
   deviation(wx: number, wy: number, radius: number, target: number): number {

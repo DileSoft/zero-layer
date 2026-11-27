@@ -7,6 +7,8 @@ import {
   ENERGY_PER_CELL,
   GRID_H,
   GRID_W,
+  HEIGHT_MAX,
+  HEIGHT_MIN,
   MAX_ENERGY,
   MID_X,
   PLAYER_ID,
@@ -16,7 +18,8 @@ import {
   TOOLS,
   UNITS,
   WORLD_H,
-  WORLD_W
+  WORLD_W,
+  ZERO_TOL
 } from './config';
 import { findPath, lineClear } from './pathfinding';
 import { Terrain } from './terrain';
@@ -33,6 +36,7 @@ import type {
   Player,
   Projectile,
   TeamId,
+  TerrainOrder,
   TerrainTool,
   Unit,
   UnitKind,
@@ -69,14 +73,20 @@ export class Game {
   markers: Marker[] = [];
   blocked = new Uint8Array(GRID_W * GRID_H);
 
-  camera: Camera = { x: WORLD_W / 2, y: WORLD_H / 2, zoom: 1 };
+  camera: Camera = {
+    x: WORLD_W / 2,
+    y: WORLD_H / 2,
+    zoom: 1,
+    yaw: 0,
+    pitch: 0.8
+  };
   mouse: MouseState = { sx: 0, sy: 0, wx: WORLD_W / 2, wy: WORLD_H / 2, over: false };
 
   selectedUnits: number[] = [];
   selectedBuildingId: number | null = null;
   placement: Placement | null = null;
   activeTool: TerrainTool | null = null;
-  toolCooldown = 0;
+  terrainOrders: TerrainOrder[] = [];
 
   difficultyKey: DifficultyKey = 'normal';
   difficulty: DifficultyDef = DIFFICULTY.normal;
@@ -146,13 +156,13 @@ export class Game {
     this.selectedBuildingId = null;
     this.placement = null;
     this.activeTool = null;
-    this.toolCooldown = 0;
+    this.terrainOrders = [];
     this.checkTimer = 0;
 
     this.spawnInitial();
     this.rebuildBlocked();
 
-    this.camera = { x: WORLD_W / 2, y: WORLD_H / 2, zoom: 1 };
+    this.camera = { x: WORLD_W / 2, y: WORLD_H / 2, zoom: 1, yaw: 0, pitch: 0.8 };
     this.mouse = { sx: 0, sy: 0, wx: WORLD_W / 2, wy: WORLD_H / 2, over: false };
 
     this.bot = new Bot(this, difficulty);
@@ -335,7 +345,8 @@ export class Game {
           ? { x: x + (owner === 0 ? 88 : -88), y }
           : null,
       dead: false,
-      hitFlash: 0
+      hitFlash: 0,
+      stress: 0
     };
     this.buildings.push(b);
     this.rebuildBlocked();
@@ -452,52 +463,180 @@ export class Game {
     if (wx + r > MID_X - 3) {
       return { ok: false, reason: 'Только на своей половине' };
     }
-    if (this.player.energy < def.cost) {
+    if (kind !== 'erase' && this.player.energy < def.costPerSecond) {
       return { ok: false, reason: 'Не хватает энергии' };
     }
     return { ok: true, reason: def.name };
   }
 
-  useTool(wx: number, wy: number): boolean {
-    if (!this.activeTool || this.state !== 'playing' || this.paused) return false;
-    if (this.toolCooldown > 0) return false;
+  terrainOrderDrain(owner: TeamId = 0): number {
+    let sum = 0;
+    for (const o of this.terrainOrders) {
+      if (o.owner === owner && !o.done) sum += o.costPerSecond;
+    }
+    return sum;
+  }
+
+  unitWorkDrain(owner: TeamId = 0): number {
+    let sum = 0;
+    for (const u of this.units) {
+      if (u.dead || u.owner !== owner || u.order?.type !== 'work') continue;
+      sum += UNITS[u.kind].work?.energyPerSecond ?? 0;
+    }
+    return sum;
+  }
+
+  createTerrainOrder(wx: number, wy: number): boolean {
+    if (!this.activeTool || this.activeTool === 'erase') return false;
+    if (this.state !== 'playing' || this.paused) return false;
     const kind = this.activeTool;
     const def = TOOLS[kind];
     const check = this.canUseToolAt(kind, wx, wy);
     if (!check.ok) {
       this.notify(check.reason, true);
       this.sfx('error', wx, wy);
-      this.toolCooldown = 0.3;
+      return false;
+    }
+    if (this.terrainOrders.length >= 6) {
+      this.notify('Слишком много приказов земли', true);
+      this.sfx('error', wx, wy);
+      return false;
+    }
+    for (const o of this.terrainOrders) {
+      if (o.tool !== kind) continue;
+      if (dist(wx, wy, o.x, o.y) < o.radius * 0.55) {
+        this.notify('Здесь уже есть такой приказ', true);
+        return false;
+      }
+    }
+
+    let target = 0;
+    if (kind !== 'flatten') {
+      const avg = this.terrain.average(wx, wy, def.radius * 0.7);
+      const delta = kind === 'dig' ? -1.4 : 1.4;
+      target = clamp(avg + delta, HEIGHT_MIN + 0.15, HEIGHT_MAX - 0.15);
+    }
+    const startDeviation = this.terrain.deviation(wx, wy, def.radius * 0.85, target);
+    if (startDeviation < 0.12) {
+      this.notify(kind === 'flatten' ? 'Здесь уже зерослой' : 'Здесь уже нужный уровень');
       return false;
     }
 
-    this.player.energy -= def.cost;
-    if (kind === 'flatten') {
-      const changed = this.terrain.levelCircle(wx, wy, def.radius, 0, 4.4, 1);
-      this.stats.flattened += changed;
-    } else {
-      this.terrain.addCircle(wx, wy, def.radius, kind === 'dig' ? -0.75 : 0.75);
-    }
-
-    this.addParticles(wx, wy, 16, {
-      color: def.color,
-      speed: 55,
-      life: 0.65,
-      size: 2,
-      gravity: kind === 'hill' ? -14 : 18
-    });
-    this.addParticles(wx, wy, 8, {
-      color: kind === 'dig' ? '#6c5a45' : '#7fe8d5',
-      speed: 32,
-      life: 0.9,
-      size: 2.6,
-      gravity: -5
+    this.terrainOrders.push({
+      id: nextId++,
+      owner: 0,
+      tool: kind,
+      x: wx,
+      y: wy,
+      radius: def.radius,
+      target,
+      rate: def.rate,
+      costPerSecond: def.costPerSecond,
+      startDeviation,
+      deviation: startDeviation,
+      progress: 0,
+      paused: false,
+      done: false
     });
     this.addMarker(wx, wy, 'work', def.color);
-    this.shake = Math.min(5, this.shake + 1.6);
-    this.sfx('tool', wx, wy);
-    this.toolCooldown = 0.22;
+    this.addParticles(wx, wy, 8, {
+      color: def.color,
+      speed: 34,
+      life: 0.55,
+      size: 1.8,
+      gravity: 0
+    });
+    this.sfx('toolpick', wx, wy);
     return true;
+  }
+
+  eraseTerrainOrders(wx: number, wy: number): number {
+    if (this.activeTool !== 'erase') return 0;
+    if (this.state !== 'playing' || this.paused) return 0;
+    const def = TOOLS.erase;
+    const check = this.canUseToolAt('erase', wx, wy);
+    if (!check.ok) {
+      this.notify(check.reason, true);
+      this.sfx('error', wx, wy);
+      return 0;
+    }
+
+    let removed = 0;
+    this.terrainOrders = this.terrainOrders.filter((o) => {
+      if (o.owner !== 0) return true;
+      if (dist(wx, wy, o.x, o.y) > def.radius + o.radius * 0.6) return true;
+      removed++;
+      return false;
+    });
+    for (const u of this.units) {
+      if (u.dead || u.owner !== 0) continue;
+      if (u.order?.type !== 'work') continue;
+      if (dist(wx, wy, u.order.x, u.order.y) > def.radius + u.radius) continue;
+      u.order = null;
+      u.working = false;
+      removed++;
+    }
+
+    this.addParticles(wx, wy, 14, {
+      color: def.color,
+      speed: 55,
+      life: 0.5,
+      size: 1.8,
+      gravity: 8
+    });
+    this.addMarker(wx, wy, 'work', def.color);
+    this.sfx('eraser', wx, wy);
+    if (removed > 0) {
+      this.notify(`Отменено приказов: ${removed}`);
+    } else {
+      this.notify('Здесь нет приказов земли');
+    }
+    return removed;
+  }
+
+  private updateTerrainOrders(dt: number): void {
+    if (this.terrainOrders.length === 0) return;
+    for (const o of this.terrainOrders) {
+      if (o.done) continue;
+      const t = this.terrain;
+      let deviation = t.deviation(o.x, o.y, o.radius * 0.85, o.target);
+      o.deviation = deviation;
+      o.progress =
+        o.startDeviation > 0.001 ? clamp(1 - deviation / o.startDeviation, 0, 1) : 1;
+      if (deviation < 0.12) {
+        o.done = true;
+        continue;
+      }
+      const cost = o.costPerSecond * dt;
+      const p = this.players[o.owner];
+      if (p.energy < cost) {
+        o.paused = true;
+        continue;
+      }
+      p.energy -= cost;
+      o.paused = false;
+      const changed = t.levelCircle(o.x, o.y, o.radius, o.target, o.rate, dt);
+      if (o.tool === 'flatten') this.stats.flattened += changed;
+      deviation = t.deviation(o.x, o.y, o.radius * 0.85, o.target);
+      o.deviation = deviation;
+      o.progress =
+        o.startDeviation > 0.001 ? clamp(1 - deviation / o.startDeviation, 0, 1) : 1;
+      if (deviation < 0.12) o.done = true;
+    }
+
+    for (const o of this.terrainOrders) {
+      if (!o.done) continue;
+      this.addParticles(o.x, o.y, 14, {
+        color: TOOLS[o.tool].color,
+        speed: 45,
+        life: 0.7,
+        size: 1.8,
+        gravity: -4
+      });
+      this.addMarker(o.x, o.y, 'move', TOOLS[o.tool].color);
+      this.sfx('done', o.x, o.y);
+    }
+    this.terrainOrders = this.terrainOrders.filter((o) => !o.done);
   }
 
   placeSelected(): boolean {
@@ -798,6 +937,13 @@ export class Game {
   }
 
   private applyWork(u: Unit, work: WorkDef, order: { x: number; y: number }, dt: number): void {
+    const p = this.players[u.owner];
+    const cost = work.energyPerSecond * dt;
+    if (p.energy < cost) {
+      u.working = false;
+      return;
+    }
+    p.energy -= cost;
     const changed = this.terrain.levelCircle(
       order.x,
       order.y,
@@ -1230,9 +1376,9 @@ export class Game {
     if (this.state !== 'playing' || this.paused) return;
     dt = Math.min(dt, 0.1);
     this.time += dt;
-    this.toolCooldown = Math.max(0, this.toolCooldown - dt);
     this.bot?.update(dt);
     this.updateEconomy(dt);
+    this.updateTerrainOrders(dt);
     this.updateBuildings(dt);
     for (const u of this.units) this.updateUnit(u, dt);
     this.resolveCollisions();
@@ -1278,7 +1424,59 @@ export class Game {
         item.progress += dt;
         if (item.progress >= item.time) this.spawnFromFactory(b);
       }
+
+      const quality = this.foundationQuality(b.kind, b.x, b.y);
+      b.stress = quality.rate;
+      if (b.progress >= 1 && quality.rate > 0) {
+        b.hp -= quality.rate * dt;
+        if (Math.random() < dt * 1.1) {
+          this.addParticles(
+            b.x + randRange(-b.size * 0.4, b.size * 0.4),
+            b.y + randRange(-b.size * 0.4, b.size * 0.4),
+            1,
+            { color: '#c9a57a', speed: 12, life: 0.8, size: 1.6, gravity: 6 }
+          );
+        }
+        if (b.hp <= 0) {
+          this.killEntity(b);
+          continue;
+        }
+      }
     }
+  }
+
+  foundationQuality(
+    kind: BuildingKind,
+    wx: number,
+    wy: number
+  ): { stable: boolean; rate: number; roughness: number; offset: number } {
+    const def = BUILDINGS[kind];
+    const hs = def.size / 2 + 3;
+    const x0 = Math.max(0, Math.floor((wx - hs) / CELL));
+    const y0 = Math.max(0, Math.floor((wy - hs) / CELL));
+    const x1 = Math.min(GRID_W - 1, Math.floor((wx + hs - 0.01) / CELL));
+    const y1 = Math.min(GRID_H - 1, Math.floor((wy + hs - 0.01) / CELL));
+    let min = Infinity;
+    let max = -Infinity;
+    let sumAbs = 0;
+    let n = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const h = this.terrain.get(x, y);
+        if (h < min) min = h;
+        if (h > max) max = h;
+        sumAbs += Math.abs(h);
+        n++;
+      }
+    }
+    if (n === 0) return { stable: true, rate: 0, roughness: 0, offset: 0 };
+    const roughness = max - min;
+    const offset = sumAbs / n;
+    const stable = roughness <= 0.12 && offset <= ZERO_TOL;
+    const severity =
+      Math.max(0, roughness - 0.08) * 1.3 + Math.max(0, offset - ZERO_TOL) * 0.9;
+    const rate = stable ? 0 : 4 + severity * 14;
+    return { stable, rate, roughness, offset };
   }
 
   private cleanup(): void {
@@ -1313,6 +1511,7 @@ export class Game {
       this.winner = !pAlive && !eAlive ? null : pAlive ? 0 : 1;
       this.placement = null;
       this.activeTool = null;
+      this.terrainOrders = [];
       this.sfx(this.winner === 0 ? 'victory' : 'defeat', 0, 0);
       this.onGameOver?.();
     }

@@ -86,12 +86,13 @@ export class UI {
       '<div class="tool-title">ТЕРРАФОРМИНГ</div>' +
       TOOL_ORDER.map((key) => {
         const t = TOOLS[key];
+        const info = key === 'erase' ? `отмена · ${t.hotkey}` : `${t.costPerSecond} E/с · ${t.hotkey}`;
         return `<button class="tool-btn" data-tool="${key}" title="${t.desc}">
           <span class="tool-glyph" style="--c:${t.color}">${t.glyph}</span>
-          <span class="tool-info"><b>${t.name}</b><i>${t.cost} E · ${t.hotkey}</i></span>
+          <span class="tool-info"><b>${t.name}</b><i>${info}</i></span>
         </button>`;
       }).join('') +
-      '<div class="tool-note">только своя половина</div>';
+      '<div class="tool-status" id="tool-status">только своя половина</div>';
   }
 
   /* --------------------------------- events ------------------------------ */
@@ -382,8 +383,25 @@ export class UI {
     this.toolbar.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       const key = btn.dataset.tool as TerrainTool;
       btn.classList.toggle('active', game.activeTool === key);
-      btn.classList.toggle('poor', p.energy < TOOLS[key].cost);
+      btn.classList.toggle('poor', key !== 'erase' && p.energy < TOOLS[key].costPerSecond);
     });
+
+    const status = document.getElementById('tool-status');
+    if (status) {
+      const orders = game.terrainOrders.length;
+      const toolDrain = game.terrainOrderDrain(0);
+      const workDrain = game.unitWorkDrain(0);
+      const totalDrain = toolDrain + workDrain;
+      if (orders > 0 && workDrain > 0) {
+        status.textContent = `${orders} пр. + работа · −${totalDrain.toFixed(1)} E/с`;
+      } else if (orders > 0) {
+        status.textContent = `${orders} ${plural(orders, ['приказ', 'приказа', 'приказов'])} · −${totalDrain.toFixed(1)} E/с`;
+      } else if (workDrain > 0) {
+        status.textContent = `работа земли · −${workDrain.toFixed(1)} E/с`;
+      } else {
+        status.textContent = 'только своя половина';
+      }
+    }
   }
 
   private updateBanner(): void {
@@ -394,7 +412,18 @@ export class UI {
       this.banner.classList.remove('hidden');
       this.banner.classList.toggle('bad', bad);
       const reason = bad ? `<span class="hint">· ${game.placement.reason}</span>` : '';
-      this.banner.innerHTML = `РАЗМЕЩЕНИЕ · ${def.name.toUpperCase()}<span class="hint">· ЛКМ поставить · ПКМ отмена</span>${reason}`;
+      let stability = '';
+      if (!bad) {
+        const q = game.foundationQuality(
+          game.placement.kind,
+          game.placement.x,
+          game.placement.y
+        );
+        if (!q.stable) {
+          stability = `<span class="hint">· фундамент не в зерослое: −${q.rate.toFixed(0)} HP/с</span>`;
+        }
+      }
+      this.banner.innerHTML = `РАЗМЕЩЕНИЕ · ${def.name.toUpperCase()}<span class="hint">· ЛКМ поставить · ПКМ отмена</span>${reason}${stability}`;
       return;
     }
     if (game.paused && game.state === 'playing' && !this.helpOpen) {
@@ -407,7 +436,9 @@ export class UI {
       const def = TOOLS[game.activeTool];
       this.banner.classList.remove('hidden');
       this.banner.classList.remove('bad');
-      this.banner.innerHTML = `ИНСТРУМЕНТ · ${def.name.toUpperCase()}<span class="hint">· ЛКМ применить · ПКМ / Esc выйти</span><span class="hint">· ${def.cost} E</span>`;
+      const cost =
+        game.activeTool === 'erase' ? 'отмена приказов' : `${def.costPerSecond} E/с`;
+      this.banner.innerHTML = `ИНСТРУМЕНТ · ${def.name.toUpperCase()}<span class="hint">· ЛКМ применить · ПКМ / Esc выйти</span><span class="hint">· ${cost}</span>`;
       return;
     }
     this.banner.classList.add('hidden');
@@ -432,6 +463,8 @@ export class UI {
       building ? building.queue.map((q) => q.kind).join(',') : '',
       units.map((u) => u.id).join(','),
       units.map((u) => Math.round((u.hp / u.maxHp) * 8)).join(''),
+      building ? Math.round(building.stress) : '',
+      building ? Math.round((building.hp / building.maxHp) * 20) : '',
       afford
     ].join('|');
 
@@ -484,7 +517,7 @@ export class UI {
     this.panelContent.innerHTML = `
       <div class="panel-empty">
         <div class="ph-title">КОМАНДОВАНИЕ</div>
-        <div class="ph-sub">Выбери базу — откроется стройка. Выбери завод — производство юнитов. Инструменты терраформирования справа (Q / E / R) — только на своей половине.</div>
+        <div class="ph-sub">Выбери базу — откроется стройка. Выбери завод — производство юнитов. Инструменты земли справа (Q / E / R) создают постепенные приказы, ластик (T) их отменяет.</div>
         <div class="panel-actions" style="margin-top:2px">
           <button class="action" data-action="select-army">
             <span class="emblem" style="--c:#263c38">A</span>
@@ -568,6 +601,11 @@ export class UI {
         ? 'База даёт <b>+4 энергии/с</b> и открывает стройку. Новые здания появятся на выбранной площадке.'
         : 'ПКМ по земле при выбранном заводе задаёт <b>точку сбора</b>. Юниты выходят сразу с приказом идти туда.';
 
+    const warning =
+      b.stress > 0.5
+        ? `<div class="panel-warning">⚠ Фундамент не в зерослое: −${b.stress.toFixed(0)} HP/с. Выровняйте землю под зданием.</div>`
+        : '';
+
     this.panelContent.innerHTML = `
       <div class="panel-head">
         <span class="panel-title">${def.name.toUpperCase()}</span>
@@ -576,6 +614,7 @@ export class UI {
       </div>
       <div class="panel-actions">${actions}</div>
       ${queue}
+      ${warning}
       <div class="panel-note">${note}</div>
     `;
   }
@@ -598,7 +637,8 @@ export class UI {
       if (single.kind === 'rocket') {
         note = 'Автоматически стреляет по врагам в радиусе. <b>ПКМ</b> по врагу — сосредоточенный огонь.';
       } else {
-        note = 'ПКМ по земле — приступить к работе. Юнит будет работать, пока участок не станет готов.';
+        const cost = UNITS[single.kind].work?.energyPerSecond ?? 0;
+        note = `ПКМ по земле — приступить к работе. Юнит будет работать, пока участок не станет готов. Работа стоит <b>${cost} энергии/с</b>.`;
       }
     }
 

@@ -92,6 +92,11 @@ export class Audio {
       case 'toolpick':
         this.blip(540, 700, 0.06, 0.03, 'triangle');
         break;
+      case 'eraser':
+        if (!this.can(name, 80)) return;
+        this.noiseBurst(0.12, 0.05 * vol, 900);
+        this.blip(420, 240, 0.12, 0.04 * vol, 'triangle');
+        break;
       case 'place':
         if (!this.can(name, 80)) return;
         this.blip(330, 440, 0.12, 0.07 * vol, 'triangle');

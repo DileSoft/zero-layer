@@ -4,13 +4,14 @@ export type UnitKind = 'rocket' | 'digger' | 'hill' | 'flatten';
 export type BuildingKind = 'base' | 'factory';
 export type DifficultyKey = 'easy' | 'normal' | 'hard';
 export type WorkKind = 'dig' | 'hill' | 'flatten';
-export type TerrainTool = 'flatten' | 'dig' | 'hill';
+export type TerrainTool = 'flatten' | 'dig' | 'hill' | 'erase';
 
 export interface ToolDef {
   key: TerrainTool;
   name: string;
   desc: string;
-  cost: number;
+  costPerSecond: number;
+  rate: number;
   radius: number;
   color: string;
   glyph: string;
@@ -27,6 +28,7 @@ export interface WorkDef {
   radius: number;
   target: number;
   rate: number;
+  energyPerSecond: number;
 }
 
 export interface UnitDef {
@@ -113,6 +115,25 @@ export interface Building {
   rally: Vec | null;
   dead: boolean;
   hitFlash: number;
+  /** Потеря прочности из-за неровного фундамента, HP/с. */
+  stress: number;
+}
+
+export interface TerrainOrder {
+  id: number;
+  owner: TeamId;
+  tool: Exclude<TerrainTool, 'erase'>;
+  x: number;
+  y: number;
+  radius: number;
+  target: number;
+  rate: number;
+  costPerSecond: number;
+  startDeviation: number;
+  deviation: number;
+  progress: number;
+  paused: boolean;
+  done: boolean;
 }
 
 export interface Projectile {
@@ -184,6 +205,8 @@ export interface Camera {
   x: number;
   y: number;
   zoom: number;
+  yaw: number;
+  pitch: number;
 }
 
 export interface GameStats {

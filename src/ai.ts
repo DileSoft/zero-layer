@@ -135,6 +135,7 @@ export class Bot {
     const half = BUILDINGS[kind].size / 2;
     const radii = [74, 100, 128, 158, 188, 218, 250];
     const baseAngles = [Math.PI, Math.PI * 0.72, Math.PI * 1.28, Math.PI * 0.5, Math.PI * 1.5];
+    let fallback: { x: number; y: number } | null = null;
     for (const r of radii) {
       for (let k = 0; k < 10; k++) {
         const a =
@@ -144,10 +145,12 @@ export class Bot {
         const x = clamp(base.x + Math.cos(a) * r, half + 20, WORLD_W - half - 20);
         const y = clamp(base.y + Math.sin(a) * r, half + 20, WORLD_H - half - 20);
         if (x < MID_X + half + 10) continue;
-        if (this.game.canPlace(kind, x, y, 1).ok) return { x, y };
+        if (!this.game.canPlace(kind, x, y, 1).ok) continue;
+        if (this.game.foundationQuality(kind, x, y).stable) return { x, y };
+        if (!fallback) fallback = { x, y };
       }
     }
-    return null;
+    return fallback;
   }
 
   /* ------------------------------- production ---------------------------- */

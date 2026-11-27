@@ -288,12 +288,18 @@ button {
   font-style: normal;
 }
 
-.tool-note {
+.tool-note,
+.tool-status {
   font-size: 8px;
   color: var(--dim);
   text-align: center;
   padding: 2px 0 0;
   letter-spacing: 0.03em;
+  font-family: var(--mono);
+}
+
+.tool-status {
+  color: var(--accent);
 }
 
 @media (max-height: 700px) and (min-width: 861px) {
@@ -630,6 +636,17 @@ button {
 
 .panel-note b {
   color: var(--muted);
+}
+
+.panel-warning {
+  margin-top: 8px;
+  padding: 6px 9px;
+  border: 1px solid rgba(255, 170, 90, 0.35);
+  border-radius: 6px;
+  background: rgba(120, 60, 15, 0.16);
+  font-size: 10px;
+  line-height: 1.4;
+  color: #ffc08a;
 }
 
 /* ------------------------------- Banner / Toasts ------------------------- */
@@ -1026,17 +1043,23 @@ button {
 .keys {
   display: grid;
   grid-template-columns: 1fr;
-  gap: 5px;
+  gap: 5px 14px;
   font-size: 11px;
   color: var(--muted);
 }
 
 .keys b {
   display: inline-block;
-  min-width: 96px;
+  min-width: 82px;
   color: var(--text);
   font-family: var(--mono);
   font-size: 10px;
+}
+
+@media (min-width: 861px) {
+  .keys {
+    grid-template-columns: 1fr 1fr;
+  }
 }
 
 #help .primary {
