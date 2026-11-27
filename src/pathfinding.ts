@@ -100,7 +100,7 @@ export function findPath(
   sy: number,
   tx: number,
   ty: number,
-  maxExpand = 16000
+  maxExpand = 40000
 ): Vec[] | null {
   let s = nearestFree(blocked, w, h, sx, sy);
   let t = nearestFree(blocked, w, h, tx, ty);

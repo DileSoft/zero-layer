@@ -9,9 +9,9 @@ import type {
   UnitKind
 } from './types';
 
-export const CELL = 10;
-export const GRID_W = 112;
-export const GRID_H = 84;
+export const CELL = 5;
+export const GRID_W = 224;
+export const GRID_H = 168;
 export const WORLD_W = GRID_W * CELL;
 export const WORLD_H = GRID_H * CELL;
 export const MID_X = WORLD_W / 2;
@@ -44,10 +44,8 @@ export const WORK_STANDOFF = 1.45;
 export const CRACK_MIN_DELAY = 5;
 export const CRACK_MAX_DELAY = 15;
 export const CRACK_GROW_TIME = 12;
-/** Суммарное смещение обычной трещины. */
-export const CRACK_DEPTH = 0.04;
-/** Дополнительное смещение глубокой трещины. */
-export const CRACK_DEEP_DEPTH = 0.08;
+/** Глубина волнистой линии провала. */
+export const CRACK_DEPTH = 0.38;
 
 /** Случайные события рельефа: обвалы и метеориты. */
 export const COLLAPSE_FIRST = 24;
@@ -55,7 +53,7 @@ export const COLLAPSE_INTERVAL = [20, 45] as const;
 export const METEOR_FIRST = 35;
 export const METEOR_INTERVAL = [30, 55] as const;
 
-export const ENERGY_PER_CELL = 0.024;
+export const ENERGY_PER_CELL = 0.005;
 export const BASE_INCOME = 4;
 export const START_ENERGY = 150;
 export const MAX_ENERGY = 9999;

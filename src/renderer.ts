@@ -14,7 +14,7 @@ import {
   WORLD_W
 } from './config';
 import type { Game } from './game';
-import type { Building, Marker, Unit } from './types';
+import type { Building, Marker, Rect, Unit } from './types';
 import { clamp, lerp } from './utils';
 
 const BASE_VIEW = 780;
@@ -114,10 +114,10 @@ export class Renderer {
   private meteorVisuals = new Map<number, THREE.Group>();
   private meteorGeo: THREE.IcosahedronGeometry;
   private meteorMat: THREE.MeshBasicMaterial;
-  private crackGeo: THREE.BufferGeometry | null = null;
-  private crackMesh: THREE.Mesh | null = null;
-  private crackPositions: Float32Array | null = null;
-  private lastCrackVisual = -1;
+  private lastTerrainRevision = -1;
+  private lastCrackRevision = -1;
+  private lastTerrainMeshAt = -10;
+  private lastMiniPaint = -10;
   private workAreaVisuals = new Map<number, WorkAreaVisual>();
   private particleGeo: THREE.BufferGeometry;
   private particlePoints: THREE.Points;
@@ -196,11 +196,11 @@ export class Renderer {
       emissiveIntensity: 0.12
     });
     this.zeroMat = new THREE.PointsMaterial({
-      size: 2.9,
+      size: 2.1,
       sizeAttenuation: false,
       vertexColors: true,
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.82,
       depthWrite: false
     });
     this.hullMat = new THREE.MeshStandardMaterial({
@@ -672,34 +672,16 @@ export class Renderer {
     this.boundary = line;
     this.scene.add(line);
 
-    const cgeo = new THREE.BufferGeometry();
-    this.crackPositions = new Float32Array(9000 * 9);
-    cgeo.setAttribute(
-      'position',
-      new THREE.BufferAttribute(this.crackPositions, 3)
-    );
-    cgeo.setDrawRange(0, 0);
-    this.crackGeo = cgeo;
-    const cracks = new THREE.Mesh(
-      cgeo,
-      new THREE.MeshBasicMaterial({
-        color: 0x0d120f,
-        transparent: true,
-        opacity: 0.9,
-        depthWrite: false,
-        side: THREE.DoubleSide
-      })
-    );
-    cracks.frustumCulled = false;
-    cracks.renderOrder = 3;
-    this.crackMesh = cracks;
-    this.scene.add(cracks);
-    this.lastCrackVisual = -1;
-
     this.updateTerrainMesh();
+    this.lastTerrainRevision = t.revision;
+    this.lastCrackRevision = t.crackRevision;
+    this.lastTerrainMeshAt = this.game.time;
   }
 
   private disposeTerrain(): void {
+    this.lastTerrainRevision = -1;
+    this.lastCrackRevision = -1;
+    this.lastTerrainMeshAt = -10;
     if (this.terrainMesh) {
       this.scene.remove(this.terrainMesh);
       this.terrainMesh.geometry.dispose();
@@ -729,24 +711,31 @@ export class Renderer {
       this.skirt.geometry.dispose();
       this.skirt = null;
     }
-    if (this.crackMesh) {
-      this.scene.remove(this.crackMesh);
-      this.crackMesh.geometry.dispose();
-      (this.crackMesh.material as THREE.Material).dispose();
-      this.crackMesh = null;
-    }
-    this.crackGeo = null;
-    this.crackPositions = null;
   }
 
-  private updateTerrainMesh(): void {
+  private updateTerrainMesh(rect?: Rect | null): void {
     const t = this.game.terrain;
     const pos = this.terrainPositions;
     const col = this.terrainColors;
     if (!pos || !col || !this.terrainGeo) return;
 
-    for (let j = 0; j < VH; j++) {
-      for (let i = 0; i < VW; i++) {
+    let i0 = 0;
+    let i1 = VW - 1;
+    let j0 = 0;
+    let j1 = VH - 1;
+    if (rect) {
+      i0 = Math.max(0, Math.floor(rect.x0) - 1);
+      i1 = Math.min(VW - 1, Math.ceil(rect.x1) + 1);
+      j0 = Math.max(0, Math.floor(rect.y0) - 1);
+      j1 = Math.min(VH - 1, Math.ceil(rect.y1) + 1);
+    }
+    const pi0 = Math.max(0, i0 - 1);
+    const pi1 = Math.min(VW - 1, i1 + 1);
+    const pj0 = Math.max(0, j0 - 1);
+    const pj1 = Math.min(VH - 1, j1 + 1);
+
+    for (let j = pj0; j <= pj1; j++) {
+      for (let i = pi0; i <= pi1; i++) {
         let sum = 0;
         let n = 0;
         for (let dy = -1; dy <= 0; dy++) {
@@ -760,17 +749,40 @@ export class Renderer {
           }
         }
         const h = n > 0 ? sum / n : 0;
-        this.vertexHeights[j * VW + i] = h;
-        const p = (j * VW + i) * 3;
-        pos[p] = i * CELL;
-        pos[p + 1] = h * HSCALE;
-        pos[p + 2] = j * CELL;
+        const idx = j * VW + i;
+        this.vertexHeights[idx] = h;
+        if (i >= i0 && i <= i1 && j >= j0 && j <= j1) {
+          const p = idx * 3;
+          pos[p] = i * CELL;
+          pos[p + 1] = h * HSCALE;
+          pos[p + 2] = j * CELL;
+        }
       }
     }
 
     const half = GRID_W / 2;
-    for (let j = 0; j < VH; j++) {
-      for (let i = 0; i < VW; i++) {
+    const nAttr = this.terrainGeo.attributes.normal as THREE.BufferAttribute;
+    const nrm = nAttr.array as Float32Array;
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
+        const idx = j * VW + i;
+        const hL = this.vertexHeights[j * VW + Math.max(0, i - 1)];
+        const hR = this.vertexHeights[j * VW + Math.min(VW - 1, i + 1)];
+        const hD = this.vertexHeights[Math.max(0, j - 1) * VW + i];
+        const hU = this.vertexHeights[Math.min(VH - 1, j + 1) * VW + i];
+        const nx = -(hR - hL) * HSCALE;
+        const nz = -(hU - hD) * HSCALE;
+        const ny = 2 * CELL;
+        const len = Math.hypot(nx, ny, nz) || 1;
+        nrm[idx * 3] = nx / len;
+        nrm[idx * 3 + 1] = ny / len;
+        nrm[idx * 3 + 2] = nz / len;
+      }
+    }
+    nAttr.needsUpdate = true;
+
+    for (let j = j0; j <= j1; j++) {
+      for (let i = i0; i <= i1; i++) {
         const idx = j * VW + i;
         const h = this.vertexHeights[idx];
         const hq = Math.round(h * 2) / 2;
@@ -797,13 +809,16 @@ export class Renderer {
 
         let zeroN = 0;
         let cellN = 0;
+        let crackSum = 0;
         for (let dy = -1; dy <= 0; dy++) {
           for (let dx = -1; dx <= 0; dx++) {
             const cx = i + dx;
             const cy = j + dy;
             if (cx < 0 || cy < 0 || cx >= GRID_W || cy >= GRID_H) continue;
             cellN++;
-            if (t.zero[cy * GRID_W + cx]) zeroN++;
+            const ci = cy * GRID_W + cx;
+            if (t.zero[ci]) zeroN++;
+            crackSum += t.crack[ci];
           }
         }
         const zf = cellN > 0 ? zeroN / cellN : 0;
@@ -812,6 +827,12 @@ export class Renderer {
           r = lerp(r, zc[0], zf * 0.26);
           g = lerp(g, zc[1], zf * 0.26);
           b = lerp(b, zc[2], zf * 0.26);
+        }
+        if (crackSum > 0 && cellN > 0) {
+          const k = 1 - (crackSum / cellN) * 0.5;
+          r *= k;
+          g *= k;
+          b *= k;
         }
 
         col[idx * 3] = this.srgbLut[clamp(Math.round(r), 0, 255)];
@@ -822,12 +843,14 @@ export class Renderer {
 
     this.terrainGeo.attributes.position.needsUpdate = true;
     this.terrainGeo.attributes.color.needsUpdate = true;
-    this.terrainGeo.computeVertexNormals();
 
     this.updateZeroPoints(t);
     this.updateBoundary(t);
     this.updateSkirt();
-    this.paintMinimap(t);
+    if (this.game.time - this.lastMiniPaint >= 0.35) {
+      this.lastMiniPaint = this.game.time;
+      this.paintMinimap(t);
+    }
   }
 
   private updateZeroPoints(t: Game['terrain']): void {
@@ -845,9 +868,10 @@ export class Renderer {
         pos[n * 3 + 1] = h * HSCALE + 1.6;
         pos[n * 3 + 2] = (y + 0.5) * CELL;
         const c = this.teamLinear[x < GRID_W / 2 ? 0 : 1];
-        col[n * 3] = c.r;
-        col[n * 3 + 1] = c.g;
-        col[n * 3 + 2] = c.b;
+        const k = 1 - t.crack[i] * 0.75;
+        col[n * 3] = c.r * k;
+        col[n * 3 + 1] = c.g * k;
+        col[n * 3 + 2] = c.b * k;
         n++;
       }
     }
@@ -977,7 +1001,20 @@ export class Renderer {
 
   draw(): void {
     this.ensureTerrain();
-    if (this.game.terrain.takeDirty()) this.updateTerrainMesh();
+    const t = this.game.terrain;
+    if (t.revision !== this.lastTerrainRevision) {
+      const crackOnly =
+        t.crackRevision !== this.lastCrackRevision &&
+        t.revision - this.lastTerrainRevision === t.crackRevision - this.lastCrackRevision;
+      const gap = this.game.time - this.lastTerrainMeshAt;
+      if (gap >= (crackOnly ? 0.2 : 0.033)) {
+        const dirty = t.takeDirty();
+        this.updateTerrainMesh(dirty);
+        this.lastTerrainRevision = t.revision;
+        this.lastCrackRevision = t.crackRevision;
+        this.lastTerrainMeshAt = this.game.time;
+      }
+    }
 
     this.syncBuildings();
     this.syncUnits();
@@ -986,7 +1023,6 @@ export class Renderer {
     this.syncMarkers();
     this.syncPaintMarks();
     this.syncMeteors();
-    this.updateCrackVisual();
     this.syncWorkAreas();
     this.updateBrush();
     this.updateGhost();
@@ -1504,68 +1540,6 @@ export class Renderer {
   }
 
   /* ------------------------------ env visuals ---------------------------- */
-
-  private updateCrackVisual(): void {
-    if (this.game.time - this.lastCrackVisual < 0.12) return;
-    this.lastCrackVisual = this.game.time;
-    const pos = this.crackPositions;
-    const geo = this.crackGeo;
-    if (!pos || !geo) return;
-    const t = this.game.terrain;
-    const max = pos.length / 9;
-    let n = 0;
-
-    const putTri = (
-      cx: number,
-      cy: number,
-      a: number,
-      len: number,
-      wid: number
-    ): boolean => {
-      if (n >= max) return false;
-      const pts: Array<[number, number]> = [
-        [cx + Math.cos(a) * len, cy + Math.sin(a) * len],
-        [cx + Math.cos(a + 2.35) * wid, cy + Math.sin(a + 2.35) * wid],
-        [cx + Math.cos(a - 2.35) * wid, cy + Math.sin(a - 2.35) * wid]
-      ];
-      for (let k = 0; k < 3; k++) {
-        const [px, py] = pts[k];
-        const b = n * 9 + k * 3;
-        pos[b] = px;
-        pos[b + 1] = t.heightAt(px, py) * HSCALE + 1.4;
-        pos[b + 2] = py;
-      }
-      n++;
-      return true;
-    };
-
-    for (let y = 0; y < GRID_H && n < max; y++) {
-      for (let x = 0; x < GRID_W && n < max; x++) {
-        const c = t.crack[y * GRID_W + x];
-        if (c < 0.03) continue;
-        const cx = (x + 0.5) * CELL;
-        const cy = (y + 0.5) * CELL;
-        const seed = ((x * 73856093) ^ (y * 19349663)) >>> 0;
-        const a = (seed % 6283) / 1000;
-        const deep = t.isDeepCrack(x, y);
-        const len = deep ? 2.8 + c * 4 : 1.5 + c * 2.2;
-        const wid = deep ? 1.6 + c * 2 : 1 + c * 1.2;
-        putTri(cx, cy, a, len, wid);
-        if (deep && c > 0.65 && (seed & 1) === 0) {
-          putTri(
-            cx + Math.cos(a + 2.6) * 2.4,
-            cy + Math.sin(a + 2.6) * 2.4,
-            a + 1.7,
-            len * 0.55,
-            wid * 0.55
-          );
-        }
-      }
-    }
-
-    geo.setDrawRange(0, n * 3);
-    geo.attributes.position.needsUpdate = true;
-  }
 
   private syncMeteors(): void {
     const seen = new Set<number>();

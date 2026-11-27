@@ -1,7 +1,6 @@
 import {
   BASE_POS,
   CELL,
-  CRACK_DEEP_DEPTH,
   CRACK_DEPTH,
   CRACK_GROW_TIME,
   CRACK_MAX_DELAY,
@@ -22,28 +21,66 @@ export class Terrain {
   readonly heights: Float32Array;
   readonly zero: Uint8Array;
   readonly zeroCount: [number, number] = [0, 0];
-  /** 0..1 — насколько клетка зерослоя покрыта трещинами. */
+  /** 0..1 — текущая интенсивность трещины для затемнения рельефа. */
   readonly crack: Float32Array;
+  /** Статический рисунок волнистых линий трещин (0..1). */
+  readonly crackMask: Float32Array;
   /** Секунды до начала трещин после последнего выравнивания. */
   readonly crackTimer: Float32Array;
+  /** 0..1 — насколько линия трещины уже просела. */
+  readonly crackGrow: Float32Array;
+  /** Уже применённое смещение высоты от трещин. */
+  readonly crackApplied: Float32Array;
   readonly seed: number;
   /** Растёт при каждом изменении рельефа — для пересборки навигации. */
   revision = 0;
+  /** Растёт только от трещин — чтобы не перестраивать меш каждый кадр. */
+  crackRevision = 0;
 
   private dirty: Rect | null = null;
+  private crackDelayNoise: ValueNoise;
+  private inCrackUpdate = false;
 
   constructor(seed: number) {
     this.seed = Math.floor(seed);
     this.heights = new Float32Array(this.w * this.h);
     this.zero = new Uint8Array(this.w * this.h);
     this.crack = new Float32Array(this.w * this.h);
+    this.crackMask = new Float32Array(this.w * this.h);
     this.crackTimer = new Float32Array(this.w * this.h);
+    this.crackGrow = new Float32Array(this.w * this.h);
+    this.crackApplied = new Float32Array(this.w * this.h);
+    this.crackDelayNoise = new ValueNoise(this.seed + 515151);
+    this.buildCrackMask();
     this.generate();
     this.recomputeAllZero();
     for (let i = 0; i < this.zero.length; i++) {
-      if (this.zero[i]) this.crackTimer[i] = this.rollCrackDelay();
+      if (this.zero[i]) {
+        this.crackTimer[i] = this.crackDelayAt(i % this.w, (i / this.w) | 0);
+      }
     }
     this.markDirty(0, 0, this.w, this.h);
+  }
+
+  /**
+   * Рисунок трещин: волнистые линии — нулевые переходы двух полей шума.
+   * Это не отдельные декали, а разметка будущего провала в самом рельефе.
+   */
+  private buildCrackMask(): void {
+    const n1 = new ValueNoise(this.seed + 424242);
+    const n2 = new ValueNoise(this.seed + 919191);
+    for (let y = 0; y < this.h; y++) {
+      for (let x = 0; x < this.w; x++) {
+        const wx = (x + 0.5) * CELL;
+        const wy = (y + 0.5) * CELL;
+        const a = Math.abs(n1.fbm(wx / 92, wy / 92, 2));
+        const b = Math.abs(n2.fbm(wx / 47 + 5.3, wy / 47 - 2.7, 2));
+        const bandA = 1 - clamp(a / 0.04, 0, 1);
+        const bandB = 1 - clamp(b / 0.03, 0, 1);
+        const m = Math.max(bandA, bandB);
+        this.crackMask[y * this.w + x] = smoothstep(m);
+      }
+    }
   }
 
   /* ------------------------------ generation ----------------------------- */
@@ -171,65 +208,58 @@ export class Terrain {
 
   /* ------------------------------- mutations ----------------------------- */
 
-  private rollCrackDelay(): number {
-    return CRACK_MIN_DELAY + Math.random() * (CRACK_MAX_DELAY - CRACK_MIN_DELAY);
+  private crackDelayAt(cx: number, cy: number): number {
+    const wx = (cx + 0.5) * CELL;
+    const wy = (cy + 0.5) * CELL;
+    const n = this.crackDelayNoise.fbm(wx / 260, wy / 260, 2) * 0.5 + 0.5;
+    return CRACK_MIN_DELAY + clamp(n, 0, 1) * (CRACK_MAX_DELAY - CRACK_MIN_DELAY);
   }
 
-  private touchCrack(i: number): void {
+  private touchCrack(i: number): boolean {
+    let restored = false;
+    const applied = this.crackApplied[i];
+    if (applied !== 0) {
+      this.heights[i] = clamp(this.heights[i] - applied, HEIGHT_MIN, HEIGHT_MAX);
+      this.crackApplied[i] = 0;
+      restored = true;
+    }
     this.crack[i] = 0;
-    this.crackTimer[i] = this.rollCrackDelay();
+    this.crackGrow[i] = 0;
+    this.crackTimer[i] = this.crackDelayAt(i % this.w, (i / this.w) | 0);
+    return restored;
   }
 
   /**
-   * Рост трещин на зерослое. Трещины реально двигают грунт: клетки
-   * соседних «плит» проседают или приподнимаются, образуя разломы.
+   * Постепенное создание волнистых линий провала. Трещины двигают
+   * настоящие высоты рельефа, поэтому попадают в общую сетку и освещение.
    */
   updateCracks(dt: number): void {
+    this.inCrackUpdate = true;
     for (let i = 0; i < this.zero.length; i++) {
       if (!this.zero[i]) continue;
+      const mask = this.crackMask[i];
+      if (mask < 0.12) continue;
       if (this.crackTimer[i] > 0) {
         this.crackTimer[i] -= dt;
-        if (this.crackTimer[i] <= 0) this.crack[i] = Math.max(this.crack[i], 0.02);
         continue;
       }
-      if (this.crack[i] >= 1) continue;
-      const prev = this.crack[i];
-      const next = Math.min(1, prev + dt / CRACK_GROW_TIME);
-      this.crack[i] = next;
+      if (this.crackGrow[i] >= 1) continue;
+      const next = Math.min(1, this.crackGrow[i] + dt / CRACK_GROW_TIME);
+      this.crackGrow[i] = next;
+      const amount = mask * smoothstep(next);
+      this.crack[i] = amount;
 
+      const desired = -CRACK_DEPTH * amount;
+      const delta = desired - this.crackApplied[i];
+      if (Math.abs(delta) < 0.012 && next < 1) continue;
+      this.crackApplied[i] = desired;
       const cx = i % this.w;
       const cy = (i / this.w) | 0;
-      const deep = this.isDeepCrack(cx, cy);
-      const sign = this.crackSign(cx, cy);
-      let changed = false;
-      for (const step of [0.25, 0.5, 0.75, 1]) {
-        if (prev < step && next >= step) {
-          const drop = (CRACK_DEPTH + (deep ? CRACK_DEEP_DEPTH : 0)) / 4;
-          this.heights[i] = clamp(
-            this.heights[i] + sign * drop,
-            HEIGHT_MIN,
-            HEIGHT_MAX
-          );
-          changed = true;
-        }
-      }
-      if (changed) {
-        this.markDirty(cx, cy, cx + 1, cy + 1);
-        this.refreshZero(cx, cy, cx, cy);
-      }
+      this.heights[i] = clamp(this.heights[i] + delta, HEIGHT_MIN, HEIGHT_MAX);
+      this.markDirty(cx, cy, cx + 1, cy + 1);
+      this.refreshZero(cx, cy, cx, cy);
     }
-  }
-
-  /** Есть ли в клетке глубокая трещина, сильнее двигающая грунт. */
-  isDeepCrack(cx: number, cy: number): boolean {
-    return (cx + cy * 2) % 11 === 0 || (cx * 2 - cy) % 17 === 0;
-  }
-
-  /** Направление смещения плиты: соседние клетки двигаются вместе. */
-  private crackSign(cx: number, cy: number): number {
-    const px = (cx / 5) | 0;
-    const py = (cy / 5) | 0;
-    return (((px * 73856093) ^ (py * 19349663)) >>> 0) & 1 ? 1 : -1;
+    this.inCrackUpdate = false;
   }
 
   addCircle(wx: number, wy: number, radius: number, delta: number): number {
@@ -253,11 +283,13 @@ export class Terrain {
         const f = 1 - Math.sqrt(d2) / radius;
         const fall = f * f * (3 - 2 * f);
         const i = y * this.w + x;
-        this.touchCrack(i);
+        const restored = this.touchCrack(i);
         const h = this.heights[i];
         const nh = clamp(h + delta * fall, HEIGHT_MIN, HEIGHT_MAX);
         if (nh !== h) {
           this.heights[i] = nh;
+          changed++;
+        } else if (restored) {
           changed++;
         }
       }
@@ -300,10 +332,13 @@ export class Terrain {
         const f = 0.18 + 0.82 * (1 - Math.sqrt(d2) / radius);
         const step = stepMax * f;
         const i = y * this.w + x;
+        const restored = this.touchCrack(i);
         const h = this.heights[i];
-        this.touchCrack(i);
         const diff = target - h;
-        if (Math.abs(diff) < 0.0001) continue;
+        if (Math.abs(diff) < 0.0001) {
+          if (restored) changed++;
+          continue;
+        }
         const nh =
           Math.abs(diff) <= step ? target : h + Math.sign(diff) * step;
         this.heights[i] = clamp(nh, HEIGHT_MIN, HEIGHT_MAX);
@@ -388,10 +423,6 @@ export class Terrain {
         const z = this.zeroAt(x, y) ? 1 : 0;
         if (this.zero[i] !== z) {
           this.zero[i] = z;
-          if (z) {
-            this.crack[i] = 0;
-            this.crackTimer[i] = this.rollCrackDelay();
-          }
           const half = x < this.w / 2 ? 0 : 1;
           this.zeroCount[half] += z ? 1 : -1;
         }
@@ -406,6 +437,7 @@ export class Terrain {
     const ay1 = Math.min(this.h, Math.ceil(y1));
     if (ax1 <= ax0 || ay1 <= ay0) return;
     this.revision++;
+    if (this.inCrackUpdate) this.crackRevision++;
     if (!this.dirty) {
       this.dirty = { x0: ax0, y0: ay0, x1: ax1, y1: ay1 };
     } else {

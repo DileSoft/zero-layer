@@ -538,7 +538,7 @@ export class Bot {
       Math.floor(u.y / CELL),
       Math.floor(x / CELL),
       Math.floor(y / CELL),
-      9000
+      30000
     );
     return path != null;
   }

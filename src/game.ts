@@ -1336,7 +1336,7 @@ export class Game {
       const sy = Math.floor(u.y / CELL);
       const gx = Math.floor(tx / CELL);
       const gy = Math.floor(ty / CELL);
-      u.path = findPath(this.nav, GRID_W, GRID_H, sx, sy, gx, gy, 9000);
+      u.path = findPath(this.nav, GRID_W, GRID_H, sx, sy, gx, gy, 30000);
       u.pathIdx = 0;
       u.repath = randRange(1.1, 1.8);
       u.pathGoalX = tx;
