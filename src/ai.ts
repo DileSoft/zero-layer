@@ -37,6 +37,13 @@ export class Bot {
   private rescueCooldown = new Map<number, number>();
   private rescueAssignUntil = new Map<number, number>();
   private rescueJobs: RescueJob[] = [];
+  private rescueFire: Array<{
+    rocketId: number;
+    targetId: number;
+    until: number;
+    x: number;
+    y: number;
+  }> = [];
 
   constructor(game: Game, difficulty: DifficultyKey) {
     this.game = game;
@@ -52,6 +59,7 @@ export class Bot {
     this.waveTimer += dt;
     this.harassTimer += dt;
     this.updateRescue(dt);
+    this.updateRescueFire();
     if (this.timer <= 0) {
       this.timer = this.cfg.interval * randRange(0.85, 1.15);
       this.think();
@@ -466,6 +474,43 @@ export class Bot {
     if (rockets.length > 0) {
       this.game.issueOrders(rockets, rocketAim.x, rocketAim.y, null, 'act');
       this.game.addMarker(rocketAim.x, rocketAim.y, 'attack', '#ff7a4d');
+      for (const r of rockets) {
+        this.rescueFire.push({
+          rocketId: r.id,
+          targetId: u.id,
+          until: t + 14,
+          x: rocketAim.x,
+          y: rocketAim.y
+        });
+      }
+    }
+  }
+
+  /** Прекращает обстрел, как только застрявший юнит выбрался. */
+  private updateRescueFire(): void {
+    if (this.rescueFire.length === 0) return;
+    for (let i = this.rescueFire.length - 1; i >= 0; i--) {
+      const f = this.rescueFire[i];
+      const target = this.game.units.find((u) => u.id === f.targetId && !u.dead);
+      const rocket = this.game.units.find(
+        (u) => u.id === f.rocketId && !u.dead && u.owner === 1
+      );
+      const done =
+        !target ||
+        !rocket ||
+        this.game.time > f.until ||
+        !this.game.isSteepAt(target.x, target.y);
+      if (!done) continue;
+      if (
+        rocket &&
+        rocket.order?.type === 'attackGround' &&
+        dist(rocket.order.x, rocket.order.y, f.x, f.y) < 12
+      ) {
+        rocket.order = null;
+        rocket.path = null;
+        rocket.working = false;
+      }
+      this.rescueFire.splice(i, 1);
     }
   }
 
